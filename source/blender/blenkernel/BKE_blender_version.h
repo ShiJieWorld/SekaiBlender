@@ -30,8 +30,8 @@ namespace blender {
 
 /* Product branding is separate from Blender's internal compatibility version. */
 #define SEKAIBLENDER_PRODUCT_NAME "SekaiBlender"
-#define SEKAIBLENDER_PRODUCT_VERSION "1.0.1"
-#define SEKAIBLENDER_PRODUCT_VERSION_STRING "SekaiBlender 1.0.1"
+#define SEKAIBLENDER_PRODUCT_VERSION "1.0.2"
+#define SEKAIBLENDER_PRODUCT_VERSION_STRING "SekaiBlender 1.0.2"
 
 /* Blender file format version. */
 #define BLENDER_FILE_VERSION BLENDER_VERSION

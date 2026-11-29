@@ -163,8 +163,26 @@ TEST(PMXGroupMorph, RejectsCycle)
   const PMXGroupMorphReport report = analyze_group_morphs(model);
   EXPECT_FALSE(report.valid);
   EXPECT_EQ(report.error_count, 1);
+  EXPECT_EQ(report.fatal_error_count, 1);
   ASSERT_EQ(report.issues.size(), 1);
   EXPECT_NE(report.issues[0].message.find("0 -> 1 -> 0"), std::string::npos);
+}
+
+TEST(PMXGroupMorph, RejectsCycleBeyondDepthLimit)
+{
+  PMXModel model;
+  constexpr int cycle_length = 300;
+  for (int index = 0; index < cycle_length; index++) {
+    model.morphs.push_back(make_morph(MorphType::Group, "Group"));
+  }
+  for (int index = 0; index < cycle_length; index++) {
+    add_edge(model.morphs[index], (index + 1) % cycle_length, 1.0f);
+  }
+
+  const PMXGroupMorphReport report = analyze_group_morphs(model);
+  EXPECT_FALSE(report.valid);
+  EXPECT_EQ(report.fatal_error_count, 1);
+  EXPECT_EQ(report.warning_count, 0);
 }
 
 TEST(PMXGroupMorph, RejectsInvalidTargetAndNonFiniteInfluence)
@@ -177,7 +195,23 @@ TEST(PMXGroupMorph, RejectsInvalidTargetAndNonFiniteInfluence)
   const PMXGroupMorphReport report = analyze_group_morphs(model);
   EXPECT_FALSE(report.valid);
   EXPECT_EQ(report.error_count, 2);
+  EXPECT_EQ(report.fatal_error_count, 2);
   EXPECT_EQ(report.edges.size(), 0);
+}
+
+TEST(PMXGroupMorph, TreatsInfluenceLimitAsProtective)
+{
+  PMXModel model;
+  model.morphs.push_back(make_morph(MorphType::Group, "Group"));
+  model.morphs.push_back(make_morph(MorphType::Vertex, "Vertex"));
+  add_edge(model.morphs[0], 1, 2'000'000.0f);
+
+  const PMXGroupMorphReport report = analyze_group_morphs(model);
+  EXPECT_TRUE(report.valid);
+  EXPECT_EQ(report.error_count, 0);
+  EXPECT_EQ(report.fatal_error_count, 0);
+  EXPECT_EQ(report.warning_count, 1);
+  EXPECT_EQ(report.edges.size(), 1);
 }
 
 TEST(PMXGroupMorph, ExpandsNestedAndMergedVertexExpression)
@@ -222,7 +256,7 @@ TEST(PMXGroupMorph, ExpandsDirectVertexAndEmptyGroup)
   EXPECT_FLOAT_EQ(report.vertex_expressions[0].coefficients[0], 1.0f);
 }
 
-TEST(PMXGroupMorph, RejectsExpressionTermLimitWithoutPartialOutput)
+TEST(PMXGroupMorph, WarnsOnExpressionTermLimitAndKeepsOutput)
 {
   PMXModel model;
   model.morphs.push_back(make_morph(MorphType::Vertex, "Vertex"));
@@ -233,13 +267,15 @@ TEST(PMXGroupMorph, RejectsExpressionTermLimitWithoutPartialOutput)
   options.max_expression_terms = 1;
   const PMXGroupMorphReport graph = analyze_group_morphs(model, {}, options);
   const PMXGroupMorphReport report = expand_group_morph_expressions(model, graph, options);
-  EXPECT_FALSE(report.valid);
-  EXPECT_TRUE(report.vertex_expressions.empty());
-  EXPECT_EQ(report.max_terms, 0);
-  EXPECT_EQ(report.error_count, 1);
+  EXPECT_TRUE(report.valid);
+  EXPECT_FALSE(report.vertex_expressions.empty());
+  EXPECT_EQ(report.max_terms, 2);
+  EXPECT_EQ(report.error_count, 0);
+  EXPECT_EQ(report.fatal_error_count, 0);
+  EXPECT_EQ(report.warning_count, 1);
 }
 
-TEST(PMXGroupMorph, RejectsExpansionCoefficientLimitWithoutPartialOutput)
+TEST(PMXGroupMorph, WarnsOnExpansionCoefficientLimitAndKeepsOutput)
 {
   PMXModel model;
   model.morphs.push_back(make_morph(MorphType::Vertex, "Vertex"));
@@ -250,9 +286,11 @@ TEST(PMXGroupMorph, RejectsExpansionCoefficientLimitWithoutPartialOutput)
   options.max_abs_coefficient = 1.5f;
   const PMXGroupMorphReport graph = analyze_group_morphs(model, {}, options);
   const PMXGroupMorphReport report = expand_group_morph_expressions(model, graph, options);
-  EXPECT_FALSE(report.valid);
-  EXPECT_TRUE(report.vertex_expressions.empty());
-  EXPECT_EQ(report.error_count, 1);
+  EXPECT_TRUE(report.valid);
+  EXPECT_FALSE(report.vertex_expressions.empty());
+  EXPECT_EQ(report.error_count, 0);
+  EXPECT_EQ(report.fatal_error_count, 0);
+  EXPECT_EQ(report.warning_count, 1);
 }
 
 TEST(PMXGroupMorph, DoesNotMutateInputDuringExpansion)
@@ -272,7 +310,7 @@ TEST(PMXGroupMorph, DoesNotMutateInputDuringExpansion)
                   before.morphs[1].group_offsets[0].influence);
 }
 
-TEST(PMXGroupMorph, RejectsGraphEdgeLimit)
+TEST(PMXGroupMorph, WarnsOnGraphEdgeLimitAndKeepsGraphValid)
 {
   PMXModel model;
   model.morphs.push_back(make_morph(MorphType::Group, "Group"));
@@ -283,13 +321,15 @@ TEST(PMXGroupMorph, RejectsGraphEdgeLimit)
   PMXGroupMorphOptions options;
   options.max_graph_edges = 1;
   const PMXGroupMorphReport report = analyze_group_morphs(model, {}, options);
-  EXPECT_FALSE(report.valid);
-  EXPECT_EQ(report.error_count, 1);
+  EXPECT_TRUE(report.valid);
+  EXPECT_EQ(report.error_count, 0);
+  EXPECT_EQ(report.fatal_error_count, 0);
+  EXPECT_EQ(report.warning_count, 1);
   EXPECT_EQ(report.edges.size(), 1);
   EXPECT_NE(report.issues[0].message.find("edge count"), std::string::npos);
 }
 
-TEST(PMXGroupMorph, RejectsDepthLimit)
+TEST(PMXGroupMorph, WarnsOnDepthLimitAndKeepsGraphValid)
 {
   PMXModel model;
   for (int i = 0; i < 4; i++) {
@@ -302,8 +342,10 @@ TEST(PMXGroupMorph, RejectsDepthLimit)
   PMXGroupMorphOptions options;
   options.max_depth = 2;
   const PMXGroupMorphReport report = analyze_group_morphs(model, {}, options);
-  EXPECT_FALSE(report.valid);
-  EXPECT_EQ(report.error_count, 1);
+  EXPECT_TRUE(report.valid);
+  EXPECT_EQ(report.error_count, 0);
+  EXPECT_EQ(report.fatal_error_count, 0);
+  EXPECT_GE(report.warning_count, 1);
   EXPECT_NE(report.issues[0].message.find("depth"), std::string::npos);
 }
 

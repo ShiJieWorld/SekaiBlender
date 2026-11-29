@@ -13,17 +13,21 @@
 #pragma pack(push, 1)
 
 struct PMXHeader {
-    char signature[4];   // "PMX "
-    float version;       // 2.0 or 2.1
-    uint8_t header_size; // PMX header size, currently 8
-    uint8_t encoding;    // 0=UTF-16LE, 1=UTF-8
-    uint8_t add_uv_cnt;  // additional UV count
-    uint8_t vertex_idx_size;  // 1, 2, or 4
-    uint8_t texture_idx_size;
-    uint8_t material_idx_size;
-    uint8_t bone_idx_size;
-    uint8_t morph_idx_size;
-    uint8_t rigid_idx_size;
+    /* Default member initializers keep authored-model writes deterministic:
+     * a bare PMXModel used to carry indeterminate header bytes that the
+     * writer validated against raw stack garbage. version stays 0 so the
+     * writer's authored-model detection (assume PMX 2.0) still triggers. */
+    char signature[4] = {'P', 'M', 'X', ' '};  // "PMX "
+    float version = 0.0f;       // 2.0 or 2.1; 0 = authored, defaulted by the writer
+    uint8_t header_size = 8;    // PMX header size, currently 8
+    uint8_t encoding = 0;       // 0=UTF-16LE, 1=UTF-8
+    uint8_t add_uv_cnt = 0;     // additional UV count
+    uint8_t vertex_idx_size = 1;  // 1, 2, or 4
+    uint8_t texture_idx_size = 1;
+    uint8_t material_idx_size = 1;
+    uint8_t bone_idx_size = 1;
+    uint8_t morph_idx_size = 1;
+    uint8_t rigid_idx_size = 1;
 };
 
 #pragma pack(pop)
@@ -310,6 +314,11 @@ struct PMXModel {
     // Parse diagnostics populated by the formal Reader.
     size_t file_size = 0;
     size_t parse_end_offset = 0;
+
+    /* Non-fatal parse repairs, one entry per affected record (e.g. rigid-body
+     * numeric fields sanitized from NaN/Inf, GitHub issue #8). Emitted as
+     * operator warnings; they never gate the import. */
+    std::vector<std::string> parse_warnings;
 
     // Convenience
     int add_uv_count() const { return header.add_uv_cnt; }

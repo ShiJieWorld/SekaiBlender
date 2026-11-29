@@ -27,6 +27,7 @@ ROSTER_UPDATED = "2026年11月"
 # used only for ordering.
 SPONSORS = (
     {"name": "白厄逼水我兑奶喝三年", "joined": "2026-11-15", "amount": 40},
+    {"name": "teacat茶狸", "joined": "2026-11-28", "amount": 1},
 )
 
 PAGE_SIZE = 12

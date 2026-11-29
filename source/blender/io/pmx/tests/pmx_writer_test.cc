@@ -83,7 +83,16 @@ PMXModel make_round_trip_model()
   model.header.signature[1] = 'M';
   model.header.signature[2] = 'X';
   model.header.signature[3] = ' ';
-  /* Index sizes are left at zero on purpose: the writer recomputes them. */
+  /* Index sizes are zeroed on purpose: unset widths must be rejected unless
+   * the writer recomputes them. PMXHeader now carries deterministic defaults,
+   * so leaving them "unset" has to be explicit instead of relying on
+   * default-initialized bytes happening to be zero. */
+  model.header.vertex_idx_size = 0;
+  model.header.texture_idx_size = 0;
+  model.header.material_idx_size = 0;
+  model.header.bone_idx_size = 0;
+  model.header.morph_idx_size = 0;
+  model.header.rigid_idx_size = 0;
 
   model.name_local = kNameLocal;
   model.name_universal = kNameUniversal;

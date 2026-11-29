@@ -61,17 +61,25 @@ wmOperatorStatus filesel_drop_import_invoke(bContext *C, wmOperator *op, const w
 
 bool poll_file_object_drop(const bContext *C, bke::FileHandlerType * /*fh*/)
 {
-  View3D *v3d = CTX_wm_view3d(C);
-  SpaceOutliner *space_outliner = CTX_wm_space_outliner(C);
-  ARegion *region = CTX_wm_region(C);
-  if (!region || region->regiontype != RGN_TYPE_WINDOW) {
+  ScrArea *area = CTX_wm_area(C);
+  if (area == nullptr) {
+    /* Drag-hover polls resolve "area" through the context members; the direct
+     * window accessor can be null there. Missing the poll used to silently
+     * drop this handler from the drop competition, so a co-installed importer
+     * claiming the same extension (e.g. mmd_tools' .pmx handler) got used
+     * without the user ever seeing a choice. */
+    area = static_cast<ScrArea *>(CTX_data_pointer_get_type(C, "area", RNA_Area).data);
+  }
+  if (area == nullptr) {
     return false;
   }
-  if (v3d) {
+  if (area->spacetype == SPACE_VIEW3D) {
     return true;
   }
-  if (space_outliner && space_outliner->outlinevis == SO_VIEW_LAYER) {
-    return true;
+  if (area->spacetype == SPACE_OUTLINER) {
+    const SpaceOutliner *space_outliner = area->spacedata.first_as<SpaceOutliner>();
+    const bool accept = space_outliner != nullptr && space_outliner->outlinevis == SO_VIEW_LAYER;
+    return accept;
   }
   return false;
 }

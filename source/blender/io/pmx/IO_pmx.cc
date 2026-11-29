@@ -11,9 +11,9 @@
 
 namespace blender {
 
-void PMX_import(bContext *C, PMXImportParams &params)
+PMXImportResult PMX_import(bContext *C, PMXImportParams &params, ReportList *error_reports)
 {
-  io::pmx::importer_main(C, params);
+  return io::pmx::importer_main(C, params, error_reports);
 }
 
 }  // namespace blender

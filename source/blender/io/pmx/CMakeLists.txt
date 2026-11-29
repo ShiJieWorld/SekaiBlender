@@ -106,7 +106,9 @@ if(WITH_GTESTS)
     tests/pmx_bone_axis_test.cc
     tests/pmx_pose_snapshot_test.cc
     tests/pmx_import_weights_test.cc
+    tests/pmx_import_morph_test.cc
     tests/pmx_material_overlap_test.cc
+    tests/pmx_rigid_body_tolerance_test.cc
     intern/pmx_model_diff.cc
     intern/pmx_model_diff.h
     tests/pmx_model_diff_test.cc

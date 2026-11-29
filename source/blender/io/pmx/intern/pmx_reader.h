@@ -83,6 +83,17 @@ public:
         return f;
     }
 
+    /* Bounds-checked read without the non-finite gate. Callers own the
+     * tolerance policy: rigid-body numeric fields tolerate NaN/Inf the way MMD
+     * and mmd_tools do (GitHub issue #8), while mesh, bone, joint and morph
+     * data keep the strict read_float() rejection. */
+    float read_float_raw() {
+        uint32_t raw = read_unsigned_int();
+        float f;
+        memcpy(&f, &raw, sizeof(f));
+        return f;
+    }
+
     void read_float3(float out[3]) {
         out[0] = read_float();
         out[1] = read_float();

@@ -35,6 +35,7 @@ struct PMXGroupMorphIssue {
   };
 
   Severity severity = Severity::Warning;
+  bool fatal = true;
   int morph_index = -1;
   int target_morph_index = -1;
   std::string message;
@@ -81,6 +82,7 @@ struct PMXGroupMorphReport {
   int unsupported_impulse_count = 0;
   int warning_count = 0;
   int error_count = 0;
+  int fatal_error_count = 0;
   int max_depth = 0;
   int max_terms = 0;
   std::vector<PMXMorphChannel> channels;

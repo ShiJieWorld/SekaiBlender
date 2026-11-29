@@ -398,15 +398,13 @@ TEST_F(PMXRoundTripTest, reports_vertex_morph_offsets_lost_to_float32)
  * Count the ways a Vertex Morph offset cannot survive Blender's Shape Keys.
  *
  * Distinct from `reports_vertex_morph_offsets_lost_to_float32`, which measures
- * arithmetic loss. These three are structural: the offset either never reaches a
+ * arithmetic loss. These two are structural: the offset either never reaches a
  * Shape Key, or reaches one in a form that cannot be told apart from a different
  * source arrangement.
  *
- *   1. Rejected at import. `pmx_import_morph.cc` drops any offset that is
- *      non-finite or fails `reasonable_offset` (limit
- *      `max(1000, 10000 * scale)`, checked on the *pre-transform* PMX value).
- *      A rejected offset never lands in the Shape Key, so export cannot recover
- *      it and the exported count is legitimately lower.
+ *   1. Non-finite offsets are rejected before import. A rejected offset never
+ *      lands in the Shape Key, so export cannot recover it and the exported count
+ *      is legitimately lower.
  *   2. The same `vertex_index` listed more than once in one Morph. Legal PMX,
  *      and import accumulates them (`data[index] += ...`). A Shape Key holds one
  *      value per vertex, so export emits a single summed offset. Deformation is
@@ -432,16 +430,10 @@ TEST_F(PMXRoundTripTest, reports_vertex_morph_offsets_blender_cannot_represent)
 
   const PMXModel model = PMXReader::read(sample);
 
-  /* Same scale the driver imports with, and the same limit
-   * `pmx_import_morph.cc` computes from it. */
-  const float scale = 0.08f;
-  const float limit = std::max(1000.0f, 10000.0f * scale);
-
   int vertex_morphs = 0;
   int total_offsets = 0;
   int rejected_offsets = 0;
   int non_finite_offsets = 0;
-  float largest_rejected = 0.0f;
   int morphs_with_duplicates = 0;
   int duplicate_entries = 0;
   int unordered_morphs = 0;
@@ -481,13 +473,6 @@ TEST_F(PMXRoundTripTest, reports_vertex_morph_offsets_blender_cannot_represent)
         rejected_offsets++;
         continue;
       }
-      const float largest = std::max(std::max(std::fabs(offset.offset[0]),
-                                              std::fabs(offset.offset[1])),
-                                     std::fabs(offset.offset[2]));
-      if (largest > limit) {
-        rejected_offsets++;
-        largest_rejected = largest > largest_rejected ? largest : largest_rejected;
-      }
     }
 
     if (duplicates_here > 0) {
@@ -502,9 +487,8 @@ TEST_F(PMXRoundTripTest, reports_vertex_morph_offsets_blender_cannot_represent)
   std::cout << "  Vertex Morph offsets Blender cannot represent, in " << sample << "\n"
             << "    " << vertex_morphs << " Vertex Morphs, " << total_offsets
             << " offsets total\n"
-            << "    rejected at import (limit " << limit << " PMX units): " << rejected_offsets
-            << " (largest rejected component " << largest_rejected << ", " << non_finite_offsets
-            << " non-finite)\n"
+            << "    rejected at import (non-finite): " << rejected_offsets
+            << " (" << non_finite_offsets << " non-finite)\n"
             << "    duplicate vertex_index within one Morph: " << morphs_with_duplicates
             << " Morph(s), " << duplicate_entries << " extra entries\n"
             << "    Morphs whose offsets are not ascending by vertex_index: " << unordered_morphs

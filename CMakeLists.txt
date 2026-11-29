@@ -165,7 +165,7 @@ get_blender_version()
 
 # Product branding is independent from Blender's internal file-format version.
 set(SEKAIBLENDER_PRODUCT_NAME "SekaiBlender")
-set(SEKAIBLENDER_PRODUCT_VERSION "1.0.1")
+set(SEKAIBLENDER_PRODUCT_VERSION "1.0.2")
 set(SEKAIBLENDER_PRODUCT_VERSION_STRING
     "${SEKAIBLENDER_PRODUCT_NAME} ${SEKAIBLENDER_PRODUCT_VERSION}")
 

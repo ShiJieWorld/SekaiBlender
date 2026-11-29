@@ -34,7 +34,9 @@
 #include <cmath>
 #include <iomanip>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,7 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "pmx_import_mesh.hh"
 #include "pmx_import_morph_controller.hh"
 
 namespace blender::io::pmx {
@@ -83,10 +86,10 @@ static void append_group(IDProperty *array, IDProperty *item)
   MEM_delete(item);
 }
 
-static void persist_morph_definition(PMXImportContext &ctx)
+static bool persist_morph_definition(PMXImportContext &ctx)
 {
   if (!ctx.model_collection) {
-    return;
+    return false;
   }
   IDProperty *properties = IDP_ID_system_properties_ensure(&ctx.model_collection->id);
   IDProperty *definition = blender::bke::idprop::create_group(kMorphDefinitionProperty).release();
@@ -141,6 +144,7 @@ static void persist_morph_definition(PMXImportContext &ctx)
     IDProperty *controller_definition = IDP_CopyProperty(definition);
     IDP_AddToGroup(controller_props, controller_definition);
   }
+  return true;
 }
 
 static std::string key_block_path(const Key *key, const KeyBlock *key_block)
@@ -170,32 +174,20 @@ static KeyBlock *find_or_add_key_block(Main *bmain, Mesh *mesh, const char *name
   return key_block;
 }
 
-struct DriverTerm {
-  std::string variable_name;
-  std::string source_path;
-  float coefficient = 0.0f;
-};
+}  // namespace
 
-struct GeometryDriverPlan {
-  Key *dst_key = nullptr;
-  KeyBlock *dst_key_block = nullptr;
-  std::string dst_path;
-  std::vector<DriverTerm> terms;
-  std::string expression;
-};
-
-struct CreatedDriver {
-  Key *key = nullptr;
-  FCurve *fcurve = nullptr;
-};
-
-static bool add_driver_if_missing(Key *dst_key,
-                                   KeyBlock *dst_key_block,
-                                   Object *controller_obj,
-                                   Key *controller_key,
-                                   KeyBlock *controller_key_block,
-                                   CreatedDriver *r_created = nullptr)
+bool add_direct_morph_driver(Key *dst_key,
+                             KeyBlock *dst_key_block,
+                             Object *controller_obj,
+                             Key *controller_key,
+                             KeyBlock *controller_key_block,
+                             CreatedDriver *r_created)
 {
+  if (dst_key == nullptr || dst_key_block == nullptr || controller_obj == nullptr ||
+      controller_key == nullptr || controller_key_block == nullptr)
+  {
+    return false;
+  }
   const std::string dst_path = key_block_path(dst_key, dst_key_block);
   const std::string src_key_path = key_block_path(controller_key, controller_key_block);
   if (dst_path.empty() || src_key_path.empty()) {
@@ -248,6 +240,8 @@ static bool add_driver_if_missing(Key *dst_key,
   return true;
 }
 
+namespace {
+
 static std::string format_coefficient(const float coefficient)
 {
   std::ostringstream stream;
@@ -268,10 +262,17 @@ static void remove_created_driver(const CreatedDriver &created)
   BKE_fcurve_free(created.fcurve);
 }
 
-static bool add_expression_driver(const GeometryDriverPlan &plan,
-                                  Object *controller_obj,
-                                  std::vector<CreatedDriver> &created)
+}  // namespace
+
+bool add_expression_morph_driver(const GeometryDriverPlan &plan,
+                                 Object *controller_obj,
+                                 std::vector<CreatedDriver> &created)
 {
+  if (plan.dst_key == nullptr || plan.dst_key_block == nullptr || controller_obj == nullptr ||
+      plan.dst_path.empty() || plan.terms.empty() || plan.expression.empty())
+  {
+    return false;
+  }
   AnimData *adt = BKE_animdata_from_id(&plan.dst_key->id);
   if (adt && BKE_fcurve_find(&adt->drivers, plan.dst_path.c_str(), 0)) {
     return true;
@@ -304,15 +305,41 @@ static bool add_expression_driver(const GeometryDriverPlan &plan,
   return true;
 }
 
-}  // namespace
+void rollback_created_morph_drivers(std::vector<CreatedDriver> &created)
+{
+  for (auto it = created.rbegin(); it != created.rend(); ++it) {
+    remove_created_driver(*it);
+  }
+  created.clear();
+}
 
-void create_morph_controller(PMXImportContext &ctx)
+bool create_expression_driver_batch(const std::vector<GeometryDriverPlan> &plans,
+                                    Object *controller_obj,
+                                    const ExpressionDriverCreator &create_driver,
+                                    std::vector<CreatedDriver> &created)
+{
+  for (const GeometryDriverPlan &plan : plans) {
+    if (!create_driver(plan, controller_obj, created)) {
+      rollback_created_morph_drivers(created);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool create_morph_controller(PMXImportContext &ctx)
+{
+  return create_morph_controller(ctx, MorphControllerDriverHooks{});
+}
+
+bool create_morph_controller(PMXImportContext &ctx,
+                             const MorphControllerDriverHooks &hooks)
 {
   const bool has_group_channels = ctx.group_morph_report.valid &&
                                   ctx.group_morph_report.supported_channel_count >
                                       int(ctx.morph_names.size());
   if (!ctx.root_obj || (ctx.morph_names.is_empty() && !has_group_channels)) {
-    return;
+    return true;
   }
 
   Mesh *mesh_data = BKE_mesh_new_nomain(1, 0, 0, 0);
@@ -363,7 +390,8 @@ void create_morph_controller(PMXImportContext &ctx)
     }
   }
   if (!controller_key) {
-    return;
+    BKE_report(ctx.reports, RPT_ERROR, "PMX morph Controller KeyBlock creation failed");
+    return false;
   }
 
   auto controller_name_for_index = [&](const int morph_index) -> std::string {
@@ -374,8 +402,6 @@ void create_morph_controller(PMXImportContext &ctx)
     }
     return std::string();
   };
-
-  persist_morph_definition(ctx);
 
   /* R1-PMX: emit one aggregated summary warning so the user learns, at PMX
    * import time, which Group Morph edges reference unsupported morph types.
@@ -417,6 +443,7 @@ void create_morph_controller(PMXImportContext &ctx)
    * This keeps source/target resolution deterministic across split meshes and
    * lets the write phase roll back the complete batch on the first failure. */
   std::vector<GeometryDriverPlan> plans;
+  std::set<std::string> truncated_morphs;
   bool plan_valid = true;
   for (int object_index : ctx.mesh_objects.index_range()) {
     Object *obj = ctx.mesh_objects[object_index];
@@ -458,8 +485,27 @@ void create_morph_controller(PMXImportContext &ctx)
         plan_valid = false;
         break;
       }
+      bool expression_truncated = false;
       for (size_t term_index = 0; term_index < expression->raw_morph_indices.size(); term_index++) {
         const int raw_index = expression->raw_morph_indices[term_index];
+        const std::string variable_name = "m" + std::to_string(raw_index);
+        const float coefficient = expression->coefficients[term_index];
+        std::string term_expression;
+        if (std::abs(coefficient - 1.0f) <= 1.0e-7f) {
+          term_expression = variable_name;
+        }
+        else {
+          term_expression = format_coefficient(coefficient) + " * " + variable_name;
+        }
+        std::string candidate_expression = plan.expression;
+        if (!candidate_expression.empty()) {
+          candidate_expression += " + ";
+        }
+        candidate_expression += term_expression;
+        if (candidate_expression.size() > kMaxDriverExpressionLength) {
+          expression_truncated = true;
+          break;
+        }
         const std::string source_name = controller_name_for_index(raw_index);
         KeyBlock *source_key_block = source_name.empty() ? nullptr :
                                          BKE_keyblock_find_name(controller_key, source_name.c_str());
@@ -470,45 +516,43 @@ void create_morph_controller(PMXImportContext &ctx)
           plan_valid = false;
           break;
         }
-        const std::string variable_name = "m" + std::to_string(raw_index);
-        const float coefficient = expression->coefficients[term_index];
         plan.terms.push_back({variable_name, source_path, coefficient});
-        if (!plan.expression.empty()) {
-          plan.expression += " + ";
-        }
-        if (std::abs(coefficient - 1.0f) <= 1.0e-7f) {
-          plan.expression += variable_name;
-        }
-        else {
-          plan.expression += format_coefficient(coefficient) + " * " + variable_name;
-        }
+        plan.expression = std::move(candidate_expression);
       }
-      if (plan.terms.empty() || plan.expression.empty() ||
-          plan.expression.size() > kMaxDriverExpressionLength) {
+      if (plan.terms.empty() || plan.expression.empty()) {
         plan_valid = false;
         break;
+      }
+      if (expression_truncated) {
+        truncated_morphs.insert(name);
       }
       plans.push_back(std::move(plan));
     }
   }
 
+  for (const std::string &name : truncated_morphs) {
+    PMXGroupMorphIssue issue;
+    issue.severity = PMXGroupMorphIssue::Severity::Warning;
+    issue.fatal = false;
+    issue.message = "Geometry Morph Driver expression truncated for morph " + name;
+    ctx.group_morph_report.issues.push_back(std::move(issue));
+    ctx.group_morph_report.warning_count++;
+  }
+
   if (!plan_valid) {
-      BKE_report(ctx.reports,
-                 RPT_WARNING,
-                 "PMX Geometry Morph Driver plan is invalid; no new drivers were created");
-    return;
+    BKE_report(ctx.reports,
+               RPT_WARNING,
+               "PMX Geometry Morph Driver plan is invalid; no new drivers were created");
+    return false;
   }
   std::vector<CreatedDriver> created;
-  for (const GeometryDriverPlan &plan : plans) {
-    if (!add_expression_driver(plan, controller, created)) {
-      for (auto it = created.rbegin(); it != created.rend(); ++it) {
-        remove_created_driver(*it);
-      }
-      BKE_report(ctx.reports,
-                 RPT_WARNING,
-                 "PMX Geometry Morph Driver creation failed; batch rolled back");
-      return;
-    }
+  if (!create_expression_driver_batch(
+          plans, controller, hooks.expression_creator, created))
+  {
+    BKE_report(ctx.reports,
+               RPT_WARNING,
+               "PMX Geometry Morph Driver creation failed; batch rolled back");
+    return false;
   }
 
   for (int object_index : ctx.mesh_objects.index_range()) {
@@ -532,16 +576,17 @@ void create_morph_controller(PMXImportContext &ctx)
         continue;
       }
       CreatedDriver driver;
-      if (!add_driver_if_missing(mesh_data->key,
-                                 dst_key_block,
-                                 controller,
-                                 controller_key,
-                                 controller_key_block,
-                                 &driver)) {
-        for (auto it = created.rbegin(); it != created.rend(); ++it) {
-          remove_created_driver(*it);
-        }
-        return;
+      if (!hooks.direct_creator(mesh_data->key,
+                                dst_key_block,
+                                controller,
+                                controller_key,
+                                controller_key_block,
+                                &driver)) {
+        rollback_created_morph_drivers(created);
+        BKE_report(ctx.reports,
+                   RPT_ERROR,
+                   "PMX direct Geometry Morph Driver creation failed; batch rolled back");
+        return false;
       }
       if (driver.fcurve) {
         created.push_back(driver);
@@ -549,8 +594,27 @@ void create_morph_controller(PMXImportContext &ctx)
     }
   }
 
+  if (!persist_morph_definition(ctx)) {
+    rollback_created_morph_drivers(created);
+    BKE_report(ctx.reports, RPT_ERROR, "PMX morph definition persistence failed");
+    return false;
+  }
   DEG_id_tag_update(&controller->id, ID_RECALC_GEOMETRY | ID_RECALC_TRANSFORM);
   DEG_relations_tag_update(ctx.bmain);
+  return true;
+}
+
+void create_morph_controller_or_throw(PMXImportContext &ctx)
+{
+  create_morph_controller_or_throw(ctx, MorphControllerDriverHooks{});
+}
+
+void create_morph_controller_or_throw(PMXImportContext &ctx,
+                                      const MorphControllerDriverHooks &hooks)
+{
+  if (!create_morph_controller(ctx, hooks)) {
+    throw std::runtime_error("PMX morph controller creation failed");
+  }
 }
 
 }  // namespace blender::io::pmx

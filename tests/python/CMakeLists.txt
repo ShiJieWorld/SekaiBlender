@@ -1447,6 +1447,23 @@ if(WITH_USD AND TEST_SRC_DIR_EXISTS)
   )
 endif()
 
+add_blender_test(
+  mesh_markers
+  --python ${CMAKE_CURRENT_LIST_DIR}/mesh_markers_test.py
+)
+
+if(WITH_IO_PMX)
+  add_blender_test(
+    mmd_render
+    --python ${CMAKE_CURRENT_LIST_DIR}/mmd_render_test.py
+  )
+
+  add_blender_test_allow_error(
+    io_pmx_import
+    --python ${CMAKE_CURRENT_LIST_DIR}/io_pmx_import_test.py
+  )
+endif()
+
 if(TEST_SRC_DIR_EXISTS)
   add_blender_test_allow_error(
     io_fbx_import

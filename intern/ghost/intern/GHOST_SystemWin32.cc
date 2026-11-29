@@ -48,7 +48,7 @@
 
 namespace {
 
-constexpr char kSekaiBlenderWinAppID[] = "sekaiblender.1.0.1";
+constexpr char kSekaiBlenderWinAppID[] = "sekaiblender.1.0.2";
 
 }  // namespace
 #ifdef WITH_VULKAN_BACKEND

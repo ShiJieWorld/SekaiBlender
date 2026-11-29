@@ -87,6 +87,9 @@ struct PMXImportContext {
  */
 void create_mesh_object(PMXImportContext &ctx, PMXModel &model);
 
+/** Validate material face ranges before any scene data is created. */
+void validate_pmx_material_face_ranges(const PMXModel &model);
+
 /** Create the unified Empty root for one imported PMX model. */
 Object *create_model_root(PMXImportContext &ctx, const PMXModel &model);
 

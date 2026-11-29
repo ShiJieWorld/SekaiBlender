@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+
+id = "mesh_markers"
+version = "0.1.0"
+name = "Mesh Markers"
+tagline = "Save and recall vertex/edge/face selection sets; MCP agents read them via blender_read mesh_selection"
+maintainer = "Blender Lab"
+type = "add-on"
+blender_version_min = "5.1.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Mesh"]

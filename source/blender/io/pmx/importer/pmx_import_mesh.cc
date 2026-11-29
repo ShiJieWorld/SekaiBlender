@@ -149,6 +149,28 @@ static void apply_overlapping_material_blend(PMXImportContext &ctx,
   }
 }
 
+void validate_pmx_material_face_ranges(const PMXModel &model)
+{
+  if (model.face_indices.size() % 3 != 0) {
+    throw std::runtime_error("PMX face index count is not a multiple of 3");
+  }
+  const int face_num = int(model.face_indices.size() / 3);
+  int face_offset = 0;
+  for (const PMXMaterial &material : model.materials) {
+    if (material.face_vertex_count < 0 || material.face_vertex_count % 3 != 0) {
+      throw std::runtime_error("PMX material has invalid face vertex count");
+    }
+    const int face_count = material.face_vertex_count / 3;
+    if (face_count > face_num - face_offset) {
+      throw std::runtime_error("PMX material face ranges exceed mesh face count");
+    }
+    face_offset += face_count;
+  }
+  if (face_offset != face_num) {
+    throw std::runtime_error("PMX material face ranges do not cover mesh face count");
+  }
+}
+
 static Mesh *create_mesh_data(const PMXModel &model,
                               const PMXImportParams &params,
                               ReportList *reports)
@@ -252,23 +274,14 @@ static Mesh *create_mesh_data(const PMXModel &model,
 
   /* Resolve the material index of every original face first, so that skipping
    * degenerate faces does not shift the per-material face ranges. */
+  validate_pmx_material_face_ranges(model);
   Vector<int> face_material(face_num);
   int face_offset = 0;
   for (int mat_i = 0; mat_i < int(model.materials.size()); mat_i++) {
-    const int face_vertex_count = model.materials[mat_i].face_vertex_count;
-    if (face_vertex_count < 0 || face_vertex_count % 3 != 0) {
-      throw std::runtime_error("PMX material has invalid face vertex count");
-    }
-    const int face_count = face_vertex_count / 3;
-    if (face_count > face_num - face_offset) {
-      throw std::runtime_error("PMX material face ranges exceed mesh face count");
-    }
+    const int face_count = model.materials[mat_i].face_vertex_count / 3;
     for (int j = 0; j < face_count; j++) {
       face_material[face_offset++] = mat_i;
     }
-  }
-  if (face_offset != face_num) {
-    throw std::runtime_error("PMX material face ranges do not cover mesh face count");
   }
 
   /* Assign material indices per kept face. */
@@ -380,23 +393,14 @@ void create_mesh_object(PMXImportContext &ctx, PMXModel &model)
     BLI_assert(model.face_indices.size() % 3 == 0);
 
     /* Compute material index for each face. */
+    validate_pmx_material_face_ranges(model);
     Vector<int> face_mat(face_num);
     int face_offset = 0;
     for (int mat_i = 0; mat_i < int(model.materials.size()); mat_i++) {
-      const int face_vertex_count = model.materials[mat_i].face_vertex_count;
-      if (face_vertex_count < 0 || face_vertex_count % 3 != 0) {
-        throw std::runtime_error("PMX material has invalid face vertex count");
-      }
-      const int face_count = face_vertex_count / 3;
-      if (face_count > face_num - face_offset) {
-        throw std::runtime_error("PMX material face ranges exceed mesh face count");
-      }
+      const int face_count = model.materials[mat_i].face_vertex_count / 3;
       for (int j = 0; j < face_count; j++) {
         face_mat[face_offset++] = mat_i;
       }
-    }
-    if (face_offset != face_num) {
-      throw std::runtime_error("PMX material face ranges do not cover mesh face count");
     }
 
     /* Collect all created mesh objects. */

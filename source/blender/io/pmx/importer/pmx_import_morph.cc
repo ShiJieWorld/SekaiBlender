@@ -22,21 +22,17 @@
 #include "pmx_import_morph.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace blender::io::pmx {
 
 static bool finite_offset(const float offset[3])
 {
   return std::isfinite(offset[0]) && std::isfinite(offset[1]) && std::isfinite(offset[2]);
-}
-
-static bool reasonable_offset(const float offset[3], const float scale)
-{
-  const float limit = std::max(1000.0f, 10000.0f * scale);
-  return std::abs(offset[0]) <= limit && std::abs(offset[1]) <= limit &&
-         std::abs(offset[2]) <= limit;
 }
 
 static void ensure_shape_key_data(Mesh *mesh, Key *key, KeyBlock *key_block)
@@ -66,7 +62,7 @@ static void apply_morph_to_object(const PMXImportContext &ctx,
       if (offset.vertex_index < 0 || offset.vertex_index >= mesh->verts_num) {
         continue;
       }
-      if (!finite_offset(offset.offset) || !reasonable_offset(offset.offset, scale)) {
+      if (!finite_offset(offset.offset)) {
         continue;
       }
       float converted[3];
@@ -79,13 +75,47 @@ static void apply_morph_to_object(const PMXImportContext &ctx,
   for (const int new_index : new_to_old->index_range()) {
     const int old_index = (*new_to_old)[new_index];
     for (const PMXVertexMorphOffset &offset : morph.vertex_offsets) {
-      if (offset.vertex_index != old_index || !finite_offset(offset.offset) ||
-          !reasonable_offset(offset.offset, scale)) {
+      if (offset.vertex_index != old_index || !finite_offset(offset.offset)) {
         continue;
       }
       float converted[3];
       transform_coord(converted, offset.offset, scale);
       data[new_index] += float3(converted[0], converted[1], converted[2]);
+    }
+  }
+}
+
+void validate_pmx_vertex_morph_offsets(const PMXModel &model, const float scale)
+{
+  for (const PMXMorph &morph : model.morphs) {
+    if (morph.type != MorphType::Vertex) {
+      continue;
+    }
+    std::unordered_map<int, std::array<float, 3>> positions;
+    for (const PMXVertexMorphOffset &offset : morph.vertex_offsets) {
+      if (!finite_offset(offset.offset)) {
+        throw std::runtime_error("PMX vertex morph has non-finite offset");
+      }
+      if (offset.vertex_index < 0 || offset.vertex_index >= int(model.vertices.size())) {
+        throw std::runtime_error("PMX vertex morph has invalid vertex index");
+      }
+      float converted[3];
+      transform_coord(converted, offset.offset, scale);
+      if (!finite_offset(converted)) {
+        throw std::runtime_error("PMX vertex morph offset overflows during conversion");
+      }
+      auto [position, inserted] = positions.try_emplace(offset.vertex_index);
+      if (inserted) {
+        float base[3];
+        transform_coord(base, model.vertices[offset.vertex_index].pos, scale);
+        position->second = {base[0], base[1], base[2]};
+      }
+      for (int axis = 0; axis < 3; axis++) {
+        position->second[axis] += converted[axis];
+        if (!std::isfinite(position->second[axis])) {
+          throw std::runtime_error("PMX vertex morph accumulated offset overflows");
+        }
+      }
     }
   }
 }

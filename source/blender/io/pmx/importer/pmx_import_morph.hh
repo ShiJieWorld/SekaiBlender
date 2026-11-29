@@ -18,6 +18,9 @@ namespace blender::io::pmx {
 
 struct PMXImportContext;
 
+/** Reject invalid vertex morph offsets before scene creation. */
+void validate_pmx_vertex_morph_offsets(const PMXModel &model, float scale);
+
 /** Import PMX vertex morphs as relative Blender shape keys. */
 Vector<std::string> import_vertex_morphs(PMXImportContext &ctx, const PMXModel &model);
 

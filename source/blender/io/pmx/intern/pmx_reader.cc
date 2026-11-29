@@ -1,6 +1,7 @@
 #include "pmx_reader.h"
 
 #include "BLI_fileops.hh"
+#include "BLI_string_utf8.hh"
 
 #include <cstring>
 #include <algorithm>
@@ -15,6 +16,31 @@ constexpr int kMaxVertices = 10000000;
 constexpr int kMaxFaceIndices = 30000000;
 constexpr int kMaxSectionItems = 1000000;
 constexpr int kMaxNestedItems = 10000000;
+
+/* Shared "Rigid body #i/N "name"" label for parse-error and parse-warning
+ * messages. The name is sanitized for single-line display. */
+std::string rigid_body_label(int body_index, int count, const PMXRigidBody &rigid_body)
+{
+    const std::string &name = rigid_body.name_local.empty() ? rigid_body.name_universal :
+                                                              rigid_body.name_local;
+    char display_name[64];
+    const size_t length = blender::BLI_strncpy_utf8_rlen(
+        display_name, name.c_str(), sizeof(display_name));
+    std::replace_if(display_name, display_name + length, [](unsigned char character) {
+        return character < 0x20 || character == 0x7f;
+    }, ' ');
+    blender::BLI_str_utf8_invalid_substitute(display_name, length, '?');
+
+    std::ostringstream label;
+    label << "Rigid body #" << (body_index + 1) << '/' << count;
+    if (length != 0) {
+        label << ' ' << std::quoted(display_name);
+        if (length < name.size()) {
+            label << "...";
+        }
+    }
+    return label.str();
+}
 }
 
 PMXModel PMXReader::read(const std::string& filepath) {
@@ -619,31 +645,99 @@ void PMXReader::read_display_frames() {
 void PMXReader::read_rigid_bodies() {
     const int count = read_count("rigid bodies", 1, kMaxSectionItems);
     model_.rigid_bodies.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; i++) {
+    static constexpr const char *kShapeSizeFields[3] = {"shape_size.x", "shape_size.y",
+                                                        "shape_size.z"};
+    static constexpr const char *kPositionFields[3] = {"position.x", "position.y", "position.z"};
+    static constexpr const char *kRotationFields[3] = {"rotation.x", "rotation.y", "rotation.z"};
+    for (int body_index = 0; body_index < count; body_index++) {
         PMXRigidBody rigid_body{};
         rigid_body.bone_index = -1;
-        rigid_body.name_local = read_string();
-        rigid_body.name_universal = read_string();
-        rigid_body.bone_index = read_bone_index();
-        rigid_body.collision_group = r_.read_byte();
-        rigid_body.no_collision_group = r_.read_unsigned_short();
-        rigid_body.shape_type = r_.read_byte();
-        if (rigid_body.shape_type > 2) {
-            throw PMXReaderError("Invalid rigid body shape type: " +
-                                 std::to_string(rigid_body.shape_type));
+        const char *field = "name_local";
+        std::vector<std::string> sanitized_fields;
+        bool non_finite_shape_size = false;
+        try {
+            rigid_body.name_local = read_string();
+            field = "name_universal";
+            rigid_body.name_universal = read_string();
+            field = "bone_index";
+            rigid_body.bone_index = read_bone_index();
+            field = "collision_group";
+            rigid_body.collision_group = r_.read_byte();
+            field = "no_collision_group";
+            rigid_body.no_collision_group = r_.read_unsigned_short();
+            field = "shape_type";
+            rigid_body.shape_type = r_.read_byte();
+            if (rigid_body.shape_type > 2) {
+                throw PMXReaderError("Invalid rigid body shape type: " +
+                                     std::to_string(rigid_body.shape_type));
+            }
+
+            /* Rigid-body numeric fields tolerate non-finite values the way MMD
+             * and mmd_tools do (raw bytes, no parse failure; real distributed
+             * models carry them, GitHub issue #8). shape_size is forwarded
+             * untouched so the physics-definition build keeps its
+             * clamp/normalize-and-warn repair policy; every other field is
+             * sanitized here to a neutral value so no NaN/Inf reaches the
+             * physics runtime. */
+            const auto read_tolerant_field = [&](const char *field_name, float fallback) {
+                field = field_name;
+                const float value = r_.read_float_raw();
+                if (!std::isfinite(value)) {
+                    sanitized_fields.push_back(field_name);
+                    return fallback;
+                }
+                return value;
+            };
+            const auto read_forwarded_field = [&](const char *field_name) {
+                field = field_name;
+                const float value = r_.read_float_raw();
+                non_finite_shape_size |= !std::isfinite(value);
+                return value;
+            };
+            for (int axis = 0; axis < 3; axis++) {
+                rigid_body.shape_size[axis] = read_forwarded_field(kShapeSizeFields[axis]);
+            }
+            for (int axis = 0; axis < 3; axis++) {
+                rigid_body.pos[axis] = read_tolerant_field(kPositionFields[axis], 0.0f);
+            }
+            for (int axis = 0; axis < 3; axis++) {
+                rigid_body.rot[axis] = read_tolerant_field(kRotationFields[axis], 0.0f);
+            }
+            rigid_body.mass = read_tolerant_field("mass", 1.0f);
+            rigid_body.linear_damping = read_tolerant_field("linear_damping", 0.0f);
+            rigid_body.angular_damping = read_tolerant_field("angular_damping", 0.0f);
+            rigid_body.restitution = read_tolerant_field("restitution", 0.0f);
+            rigid_body.friction = read_tolerant_field("friction", 0.0f);
+
+            field = "physics_type";
+            rigid_body.physics_type = r_.read_byte();
+            if (rigid_body.physics_type > 2) {
+                throw PMXReaderError("Invalid rigid body physics type: " +
+                                     std::to_string(rigid_body.physics_type));
+            }
         }
-        r_.read_float3(rigid_body.shape_size);
-        r_.read_float3(rigid_body.pos);
-        r_.read_float3(rigid_body.rot);
-        rigid_body.mass = r_.read_float();
-        rigid_body.linear_damping = r_.read_float();
-        rigid_body.angular_damping = r_.read_float();
-        rigid_body.restitution = r_.read_float();
-        rigid_body.friction = r_.read_float();
-        rigid_body.physics_type = r_.read_byte();
-        if (rigid_body.physics_type > 2) {
-            throw PMXReaderError("Invalid rigid body physics type: " +
-                                 std::to_string(rigid_body.physics_type));
+        catch (const PMXReaderError &error) {
+            std::ostringstream message;
+            message << "\n" << rigid_body_label(body_index, count, rigid_body) << ", field "
+                    << field << ":\n" << error.what();
+            throw PMXReaderError(message.str());
+        }
+        if (!sanitized_fields.empty() || non_finite_shape_size) {
+            std::ostringstream warning;
+            warning << rigid_body_label(body_index, count, rigid_body) << ":";
+            if (!sanitized_fields.empty()) {
+                warning << " non-finite value(s) in";
+                for (size_t i = 0; i < sanitized_fields.size(); i++) {
+                    warning << (i == 0 ? " " : ", ") << sanitized_fields[i];
+                }
+                warning << " replaced with neutral values";
+            }
+            if (non_finite_shape_size) {
+                warning << (sanitized_fields.empty() ? " non-finite shape_size" :
+                                                       "; non-finite shape_size")
+                        << " forwarded unchanged (the physics build clamps it)";
+            }
+            model_.parse_warnings.push_back(warning.str());
         }
         model_.rigid_bodies.push_back(std::move(rigid_body));
     }

@@ -75,16 +75,21 @@ static void add_issue(PMXGroupMorphReport &report,
                       const PMXGroupMorphIssue::Severity severity,
                       const int morph_index,
                       const int target_morph_index,
-                      std::string message)
+                      std::string message,
+                      const bool fatal = true)
 {
   PMXGroupMorphIssue issue;
   issue.severity = severity;
+  issue.fatal = fatal;
   issue.morph_index = morph_index;
   issue.target_morph_index = target_morph_index;
   issue.message = std::move(message);
   report.issues.push_back(std::move(issue));
   if (severity == PMXGroupMorphIssue::Severity::Error) {
     report.error_count++;
+    if (fatal) {
+      report.fatal_error_count++;
+    }
   }
   else {
     report.warning_count++;
@@ -165,6 +170,56 @@ static bool validate_channel_registry(const PMXModel &model,
   return valid;
 }
 
+static std::vector<int> find_group_morph_cycle(const PMXModel &model)
+{
+  struct Frame {
+    int morph_index;
+    size_t next_offset;
+  };
+  std::vector<VisitState> states(model.morphs.size(), VisitState::White);
+  std::vector<int> path;
+  for (int root = 0; root < int(model.morphs.size()); root++) {
+    if (model.morphs[root].type != MorphType::Group || states[root] != VisitState::White) {
+      continue;
+    }
+    std::vector<Frame> stack{{root, 0}};
+    states[root] = VisitState::Gray;
+    path.push_back(root);
+    while (!stack.empty()) {
+      Frame &frame = stack.back();
+      const auto &offsets = model.morphs[frame.morph_index].group_offsets;
+      if (frame.next_offset >= offsets.size()) {
+        states[frame.morph_index] = VisitState::Black;
+        stack.pop_back();
+        path.pop_back();
+        continue;
+      }
+      const PMXGroupMorphOffset &offset = offsets[frame.next_offset++];
+      if (!std::isfinite(offset.influence)) {
+        continue;
+      }
+      const int target = offset.morph_index;
+      if (target < 0 || target >= int(model.morphs.size()) ||
+          model.morphs[target].type != MorphType::Group)
+      {
+        continue;
+      }
+      if (states[target] == VisitState::Gray) {
+        const auto cycle_begin = std::find(path.begin(), path.end(), target);
+        std::vector<int> cycle(cycle_begin, path.end());
+        cycle.push_back(target);
+        return cycle;
+      }
+      if (states[target] == VisitState::White) {
+        states[target] = VisitState::Gray;
+        path.push_back(target);
+        stack.push_back({target, 0});
+      }
+    }
+  }
+  return {};
+}
+
 static bool dfs_group(const PMXModel &model,
                       const PMXGroupMorphOptions &options,
                       const int morph_index,
@@ -175,17 +230,21 @@ static bool dfs_group(const PMXModel &model,
                       int &graph_edges,
                       int depth)
 {
+  states[morph_index] = VisitState::Gray;
+  path.push_back(morph_index);
   if (depth > options.max_depth) {
     add_issue(report,
-              PMXGroupMorphIssue::Severity::Error,
+              PMXGroupMorphIssue::Severity::Warning,
               morph_index,
               -1,
-              "Group Morph recursion depth exceeds the configured limit");
+              "Group Morph recursion depth exceeds the configured limit",
+              false);
+    path.pop_back();
+    states[morph_index] = VisitState::Black;
+    group_heights[morph_index] = 1;
     return false;
   }
 
-  states[morph_index] = VisitState::Gray;
-  path.push_back(morph_index);
   report.max_depth = std::max(report.max_depth, depth);
   bool valid = true;
   int group_height = 1;
@@ -193,10 +252,11 @@ static bool dfs_group(const PMXModel &model,
   for (const PMXGroupMorphOffset &offset : morph.group_offsets) {
     if (graph_edges >= options.max_graph_edges) {
       add_issue(report,
-                PMXGroupMorphIssue::Severity::Error,
+                PMXGroupMorphIssue::Severity::Warning,
                 morph_index,
                 -1,
-                "Group Morph edge count exceeds the configured limit");
+                "Group Morph edge count exceeds the configured limit",
+                false);
       valid = false;
       break;
     }
@@ -211,15 +271,22 @@ static bool dfs_group(const PMXModel &model,
       valid = false;
       continue;
     }
-    if (!std::isfinite(offset.influence) ||
-        std::abs(offset.influence) > options.max_abs_influence) {
+    if (!std::isfinite(offset.influence)) {
       add_issue(report,
                 PMXGroupMorphIssue::Severity::Error,
                 morph_index,
                 target,
-                "Group Morph influence is non-finite or exceeds the configured limit");
+                "Group Morph influence is non-finite");
       valid = false;
       continue;
+    }
+    if (std::abs(offset.influence) > options.max_abs_influence) {
+      add_issue(report,
+                PMXGroupMorphIssue::Severity::Warning,
+                morph_index,
+                target,
+                "Group Morph influence exceeds the configured limit",
+                false);
     }
 
     report.edges.push_back({morph_index, target, offset.influence});
@@ -286,10 +353,11 @@ static bool dfs_group(const PMXModel &model,
       const int candidate_depth = depth + group_heights[target];
       if (candidate_depth > options.max_depth) {
         add_issue(report,
-                  PMXGroupMorphIssue::Severity::Error,
+                  PMXGroupMorphIssue::Severity::Warning,
                   morph_index,
                   target,
-                  "Group Morph recursion depth exceeds the configured limit");
+                  "Group Morph recursion depth exceeds the configured limit",
+                  false);
         valid = false;
       }
       else {
@@ -318,15 +386,30 @@ PMXGroupMorphReport analyze_group_morphs(const PMXModel &model,
   report.morph_count = int(model.morphs.size());
   if (report.morph_count > options.max_morph_count) {
     add_issue(report,
-              PMXGroupMorphIssue::Severity::Error,
+              PMXGroupMorphIssue::Severity::Warning,
               -1,
               -1,
-              "Morph count exceeds the configured limit");
+              "Morph count exceeds the configured limit",
+              false);
     return report;
   }
 
   report.channels = channels.empty() ? make_default_channels(model) : channels;
   if (!validate_channel_registry(model, report.channels, report)) {
+    return report;
+  }
+  if (const std::vector<int> cycle = find_group_morph_cycle(model); !cycle.empty()) {
+    std::ostringstream message;
+    message << "Group Morph cycle:";
+    for (const int morph_index : cycle) {
+      message << ' ' << morph_index << " ->";
+    }
+    add_issue(report,
+              PMXGroupMorphIssue::Severity::Error,
+              cycle.front(),
+              cycle.back(),
+              message.str());
+    report.valid = false;
     return report;
   }
 
@@ -354,7 +437,7 @@ PMXGroupMorphReport analyze_group_morphs(const PMXModel &model,
       report.supported_channel_count++;
     }
   }
-  report.valid = report.error_count == 0;
+  report.valid = report.fatal_error_count == 0;
   return report;
 }
 
@@ -365,13 +448,12 @@ PMXGroupMorphReport expand_group_morph_expressions(const PMXModel &model,
   PMXGroupMorphReport report = validated_report;
   report.vertex_expressions.clear();
   report.max_terms = 0;
-  if (!validated_report.valid || validated_report.morph_count != int(model.morphs.size()) ||
-      validated_report.max_depth > options.max_depth) {
+  if (!validated_report.valid || validated_report.morph_count != int(model.morphs.size())) {
     add_issue(report,
               PMXGroupMorphIssue::Severity::Error,
               -1,
               -1,
-              "Cannot expand an invalid, mismatched, or too-deep Group Morph report");
+              "Cannot expand an invalid or mismatched Group Morph report");
     report.valid = false;
     return report;
   }
@@ -421,17 +503,18 @@ PMXGroupMorphReport expand_group_morph_expressions(const PMXModel &model,
       expansion_valid = false;
       return cache[morph_index];
     }
+    states[morph_index] = VisitState::Gray;
     if (group_depth > options.max_depth) {
       add_issue(report,
-                PMXGroupMorphIssue::Severity::Error,
+                PMXGroupMorphIssue::Severity::Warning,
                 morph_index,
                 -1,
-                "Group Morph expansion depth exceeds the configured limit");
-      expansion_valid = false;
+                "Group Morph expansion depth exceeds the configured limit",
+                false);
+      states[morph_index] = VisitState::Black;
       return cache[morph_index];
     }
 
-    states[morph_index] = VisitState::Gray;
     cache[morph_index][morph_index] = 1.0;
     for (const IncomingEdge &edge : incoming[morph_index]) {
       const std::map<int, double> &parent = expand_node(edge.group_index, group_depth + 1);
@@ -440,11 +523,11 @@ PMXGroupMorphReport expand_group_morph_expressions(const PMXModel &model,
         const double merged = cache[morph_index][raw_index] + contribution;
         if (!std::isfinite(merged) || std::abs(merged) > double(options.max_abs_coefficient)) {
           add_issue(report,
-                    PMXGroupMorphIssue::Severity::Error,
+                    PMXGroupMorphIssue::Severity::Warning,
                     morph_index,
                     edge.group_index,
-                    "Group Morph expansion coefficient is non-finite or exceeds the limit");
-          expansion_valid = false;
+                    "Group Morph expansion coefficient is non-finite or exceeds the limit",
+                    false);
           continue;
         }
         cache[morph_index][raw_index] = merged;
@@ -465,11 +548,11 @@ PMXGroupMorphReport expand_group_morph_expressions(const PMXModel &model,
     for (const auto &[raw_index, coefficient] : coefficients) {
       if (!std::isfinite(coefficient) || std::abs(coefficient) > double(options.max_abs_coefficient)) {
         add_issue(report,
-                  PMXGroupMorphIssue::Severity::Error,
+                  PMXGroupMorphIssue::Severity::Warning,
                   morph_index,
                   raw_index,
-                  "Group Morph expression coefficient is invalid");
-        expansion_valid = false;
+                  "Group Morph expression coefficient is invalid",
+                  false);
         continue;
       }
       if (std::abs(coefficient) <= double(options.coefficient_epsilon)) {
@@ -480,12 +563,11 @@ PMXGroupMorphReport expand_group_morph_expressions(const PMXModel &model,
     }
     if (int(expression.raw_morph_indices.size()) > options.max_expression_terms) {
       add_issue(report,
-                PMXGroupMorphIssue::Severity::Error,
+                PMXGroupMorphIssue::Severity::Warning,
                 morph_index,
                 -1,
-                "Group Morph expression term count exceeds the configured limit");
-      expansion_valid = false;
-      continue;
+                "Group Morph expression term count exceeds the configured limit",
+                false);
     }
     report.max_terms = std::max(report.max_terms, int(expression.raw_morph_indices.size()));
     report.vertex_expressions.push_back(std::move(expression));

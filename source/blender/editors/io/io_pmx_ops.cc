@@ -585,10 +585,14 @@ static wmOperatorStatus wm_pmx_import_exec(bContext *C, wmOperator *op)
   STRNCPY(params.filepath, paths[0].c_str());
 
   WM_cursor_wait(true);
-  PMX_import(C, params);
+  const PMXImportResult result = PMX_import(C, params, op->reports);
   WM_cursor_wait(false);
 
-  if (auto_apply && params.result_armature != nullptr) {
+  if (result != PMXImportResult::Succeeded) {
+    return OPERATOR_CANCELLED;
+  }
+
+  if (result == PMXImportResult::Succeeded && auto_apply && params.result_armature != nullptr) {
     Object *arm = params.result_armature;
     Main *bmain_imp = CTX_data_main(C);
     const char *legacy = BLI_getenv("MMD_IK_LEGACY");
@@ -1333,8 +1337,10 @@ void WM_OT_pmx_apply_ik(wmOperatorType *ot)
 
 void WM_OT_pmx_import(wmOperatorType *ot)
 {
-  ot->name = "Import PMX";
-  ot->description = "Import an MMD PMX model file";
+  ot->name = "Import PMX (SekaiBlender)";
+  ot->description = "Import an MMD PMX model file with the built-in importer (materials, "
+                    "physics, MMD Render support). Shown as a separate entry in the drop menu "
+                    "when the mmd_tools add-on is installed";
   ot->idname = "WM_OT_pmx_import";
 
   ot->invoke = ed::io::filesel_drop_import_invoke;

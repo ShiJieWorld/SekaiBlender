@@ -14,6 +14,7 @@ namespace blender {
 
 struct bContext;
 struct Object;
+struct ReportList;
 
 struct PMXImportParams {
   /** Full path to the PMX file being imported. */
@@ -27,6 +28,12 @@ struct PMXImportParams {
   Object *result_armature = nullptr;
 };
 
-void PMX_import(bContext *C, PMXImportParams &params);
+enum class PMXImportResult {
+  Succeeded,
+  FailedBeforeSceneChanges,
+  FailedAfterSceneChanges,
+};
+
+PMXImportResult PMX_import(bContext *C, PMXImportParams &params, ReportList *error_reports);
 
 }  // namespace blender

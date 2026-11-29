@@ -36,7 +36,9 @@
 
 #include "MEM_guardedalloc.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace blender::io::pmx::tests {
@@ -986,6 +988,78 @@ TEST_F(PMXSourceDataTest, physics_build_zero_size_rigid_body_is_clamped_not_refu
   EXPECT_NE(result.warnings[0].find("shape_size"), std::string::npos);
   /* A repaired body is not an invalid body. */
   EXPECT_EQ(result.definition.validation.invalid_rigid_bodies, 0);
+}
+
+TEST_F(PMXSourceDataTest, physics_build_normalizes_all_shape_size_components_and_round_trips)
+{
+  const float nan = std::nanf("");
+  const float inf = std::numeric_limits<float>::infinity();
+  PMXModel model;
+  model.name_local = "ShapeSizeCleanup";
+
+  PMXRigidBody sphere = make_limit_test_rigid("SphereUnusedNaN");
+  sphere.shape_size[0] = 1.0f;
+  sphere.shape_size[1] = nan;
+  sphere.shape_size[2] = inf;
+  model.rigid_bodies.push_back(sphere);
+
+  PMXRigidBody capsule = make_limit_test_rigid("CapsuleUnusedNaN");
+  capsule.shape_type = 2;
+  capsule.shape_size[0] = 1.0f;
+  capsule.shape_size[1] = 2.0f;
+  capsule.shape_size[2] = nan;
+  model.rigid_bodies.push_back(capsule);
+
+  PMXRigidBody box = make_limit_test_rigid("BoxRequiredNaN");
+  box.shape_type = 1;
+  box.shape_size[0] = 1.0f;
+  box.shape_size[1] = -2.0f;
+  box.shape_size[2] = nan;
+  model.rigid_bodies.push_back(box);
+
+  blender::mmd_physics::MMDPhysicsBuildResult result =
+      blender::mmd_physics::build_physics_definition(
+          model, blender::Vector<std::string>{}, "ShapeSizeCleanup", 0.08f);
+
+  ASSERT_TRUE(result.success()) << join_build_errors(result);
+  ASSERT_EQ(result.definition.rigid_bodies.size(), 3);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[0].shape_size[0], 0.08f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[0].shape_size[1], 0.0f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[0].shape_size[2], 0.0f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[1].shape_size[0], 0.08f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[1].shape_size[1], 0.16f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[1].shape_size[2], 0.0f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[2].shape_size[0], 0.08f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[2].shape_size[1], 1e-4f);
+  EXPECT_FLOAT_EQ(result.definition.rigid_bodies[2].shape_size[2], 1e-4f);
+  for (const auto &rigid : result.definition.rigid_bodies) {
+    for (const float size : rigid.shape_size) {
+      EXPECT_TRUE(std::isfinite(size));
+    }
+  }
+
+  ASSERT_EQ(result.warnings.size(), 3);
+  EXPECT_NE(result.warnings[0].find("unused dimensions"), std::string::npos);
+  EXPECT_NE(result.warnings[1].find("unused dimensions"), std::string::npos);
+  EXPECT_NE(result.warnings[2].find("clamped"), std::string::npos);
+
+  ASSERT_TRUE(
+      blender::mmd_physics::serialize_physics_definition(*model_collection, result.definition, &reports));
+  blender::mmd_physics::MMDPhysicsDefinition loaded;
+  ASSERT_TRUE(
+      blender::mmd_physics::deserialize_physics_definition(*model_collection, loaded, &reports));
+  ASSERT_EQ(loaded.rigid_bodies.size(), 3);
+  for (size_t body = 0; body < loaded.rigid_bodies.size(); body++) {
+    for (int axis = 0; axis < 3; axis++) {
+      EXPECT_FLOAT_EQ(loaded.rigid_bodies[body].shape_size[axis],
+                      result.definition.rigid_bodies[body].shape_size[axis]);
+    }
+  }
+
+  EXPECT_TRUE(std::isnan(model.rigid_bodies[0].shape_size[1]));
+  EXPECT_TRUE(std::isinf(model.rigid_bodies[0].shape_size[2]));
+  EXPECT_TRUE(std::isnan(model.rigid_bodies[1].shape_size[2]));
+  EXPECT_TRUE(std::isnan(model.rigid_bodies[2].shape_size[2]));
 }
 
 namespace {

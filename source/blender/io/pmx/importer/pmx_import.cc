@@ -9,15 +9,19 @@
 #include "BKE_armature.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_report.hh"
 #include "BLI_fileops.hh"
+#include "BLI_listbase.hh"
 #include "BLI_path_utils.hh"
 #include "WM_api.hh"
 #include "WM_types.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
+
+#include "MEM_guardedalloc.h"
 
 #include "IO_pmx.hh"
 #include "intern/pmx_reader.h"
@@ -37,9 +41,73 @@
 #include "pmx_source_data.hh"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace blender::io::pmx {
+
+PMXImportViewLayerState capture_pmx_import_view_layer_state(ViewLayer *view_layer)
+{
+  PMXImportViewLayerState state;
+  state.active_object = BKE_view_layer_active_object_get(view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if ((base.flag & BASE_SELECTED) != 0 && base.object != nullptr) {
+      state.selected_objects.push_back(base.object);
+    }
+  }
+  return state;
+}
+
+namespace {
+
+void restore_view_layer_state(const Main &bmain,
+                              const Scene *scene,
+                              ViewLayer *view_layer,
+                              const PMXImportViewLayerState &state)
+{
+  BKE_view_layer_synced_ensure(bmain, scene, view_layer);
+  BKE_view_layer_base_deselect_all(bmain, scene, view_layer);
+  for (Object *object : state.selected_objects) {
+    if (Base *base = BKE_view_layer_base_find(view_layer, object)) {
+      if ((base->flag & BASE_SELECTABLE) != 0) {
+        base->flag |= BASE_SELECTED;
+      }
+    }
+  }
+  view_layer->basact = state.active_object != nullptr ?
+                           BKE_view_layer_base_find(view_layer, state.active_object) :
+                           nullptr;
+}
+
+}  // namespace
+
+void rollback_pmx_import_ids(Main *bmain, const Set<const ID *> &ids_before_import)
+{
+  Set<const ID *> *ids_after_import = BKE_main_set_create(bmain, nullptr);
+  Set<ID *> ids_to_delete;
+  for (const ID *id : *ids_after_import) {
+    if (!ids_before_import.contains(id)) {
+      ids_to_delete.add(const_cast<ID *>(id));
+    }
+  }
+  BKE_id_multi_delete(bmain, ids_to_delete);
+  MEM_delete(ids_after_import);
+  DEG_relations_tag_update(bmain);
+}
+
+void rollback_pmx_import(Main *bmain,
+                         Scene *scene,
+                         ViewLayer *view_layer,
+                         const Set<const ID *> &ids_before_import,
+                         const PMXImportViewLayerState &view_layer_state)
+{
+  /* The active base may belong to an ID that is about to be deleted. */
+  view_layer->basact = nullptr;
+  rollback_pmx_import_ids(bmain, ids_before_import);
+  restore_view_layer_state(*bmain, scene, view_layer, view_layer_state);
+}
+
 namespace {
 
 void report_physics_debug(const mmd_physics::MMDPhysicsDebugReport &debug, ReportList *reports)
@@ -175,14 +243,17 @@ void report_physics_mapping(const mmd_physics::MMDPhysicsDefinition &definition,
 
 }  // namespace
 
-void importer_main(bContext *C, PMXImportParams &params)
+PMXImportResult importer_main(bContext *C,
+                              PMXImportParams &params,
+                              ReportList *error_reports,
+                              const PMXImportHooks &hooks)
 {
   Main *bmain = CTX_data_main(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
 
   if (!BLI_exists(params.filepath)) {
-    BKE_reportf(CTX_wm_reports(C), RPT_ERROR, "File not found: %s", params.filepath);
-    return;
+    BKE_reportf(error_reports, RPT_ERROR, "File not found: %s", params.filepath);
+    return PMXImportResult::FailedBeforeSceneChanges;
   }
 
   /* Read and parse the PMX file. */
@@ -190,9 +261,26 @@ void importer_main(bContext *C, PMXImportParams &params)
   try {
     model = PMXReader::read(params.filepath);
   }
-  catch (const std::exception &e) {
-    BKE_reportf(CTX_wm_reports(C), RPT_ERROR, "Failed to parse PMX: %s", e.what());
-    return;
+  catch (const std::exception &error) {
+    BKE_reportf(error_reports,
+                RPT_ERROR,
+                "Failed to parse PMX '%s': %s",
+                BLI_path_basename(params.filepath),
+                error.what());
+    return PMXImportResult::FailedBeforeSceneChanges;
+  }
+
+  try {
+    validate_pmx_material_face_ranges(model);
+    validate_pmx_vertex_morph_offsets(model, params.global_scale);
+  }
+  catch (const std::exception &error) {
+    BKE_reportf(error_reports,
+                RPT_ERROR,
+                "Failed to validate PMX '%s': %s",
+                BLI_path_basename(params.filepath),
+                error.what());
+    return PMXImportResult::FailedBeforeSceneChanges;
   }
 
   /* Set up import context. */
@@ -229,7 +317,15 @@ void importer_main(bContext *C, PMXImportParams &params)
               model.display_frames.size(),
               model.rigid_bodies.size(),
               model.joints.size());
+  for (const std::string &parse_warning : model.parse_warnings) {
+    BKE_reportf(ctx.reports, RPT_WARNING, "PMX parse: %s", parse_warning.c_str());
+  }
 
+  Scene *scene = CTX_data_scene(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  const PMXImportViewLayerState view_layer_state =
+      capture_pmx_import_view_layer_state(view_layer);
+  Set<const ID *> *ids_before_import = BKE_main_set_create(bmain, nullptr);
   try {
     bool physics_definition_persisted = false;
 
@@ -366,6 +462,10 @@ void importer_main(bContext *C, PMXImportParams &params)
     BKE_report(CTX_wm_reports(C), RPT_INFO, "PMX import phase: group morph channels");
     const std::vector<PMXMorphChannel> raw_channels = build_default_morph_channels(model);
     const PMXGroupMorphReport graph_report = analyze_group_morphs(model, raw_channels);
+    if (graph_report.fatal_error_count > 0) {
+      throw std::runtime_error("PMX group morph graph is invalid");
+    }
+    const size_t graph_issue_count = graph_report.issues.size();
     ctx.group_morph_expression_report = expand_group_morph_expressions(model, graph_report);
     std::vector<std::string> vertex_names;
     vertex_names.reserve(ctx.morph_names.size());
@@ -374,10 +474,42 @@ void importer_main(bContext *C, PMXImportParams &params)
     }
     ctx.group_morph_report = finalize_controller_channels(
         model, graph_report, ctx.morph_indices.as_span(), vertex_names);
-    /* Reuse the finalized Blender names for the already-expanded expressions. */
+    /* Reuse the finalized Blender names and merge expansion-only issues so the
+     * UI summary and persisted definition describe the complete morph graph. */
     ctx.group_morph_expression_report.channels = ctx.group_morph_report.channels;
     ctx.group_morph_expression_report.valid = ctx.group_morph_report.valid &&
                                               ctx.group_morph_expression_report.valid;
+    for (size_t issue_index = graph_issue_count;
+         issue_index < ctx.group_morph_expression_report.issues.size();
+         issue_index++)
+    {
+      const PMXGroupMorphIssue &issue = ctx.group_morph_expression_report.issues[issue_index];
+      ctx.group_morph_report.issues.push_back(issue);
+      if (issue.severity == PMXGroupMorphIssue::Severity::Error) {
+        ctx.group_morph_report.error_count++;
+        if (issue.fatal) {
+          ctx.group_morph_report.fatal_error_count++;
+        }
+      }
+      else {
+        ctx.group_morph_report.warning_count++;
+      }
+    }
+    ctx.group_morph_report.valid = ctx.group_morph_report.fatal_error_count == 0;
+    ctx.group_morph_expression_report.valid = ctx.group_morph_report.valid &&
+                                              ctx.group_morph_expression_report.valid;
+    if (ctx.group_morph_report.fatal_error_count > 0) {
+      throw std::runtime_error("PMX group morph expansion is invalid");
+    }
+    /* --- Phase 6: Create the shared vertex morph controller and drivers. */
+    BKE_report(CTX_wm_reports(C), RPT_INFO, "PMX import phase: morph controller");
+    if (hooks.create_morph_controller) {
+      hooks.create_morph_controller(ctx);
+    }
+    else {
+      create_morph_controller_or_throw(ctx);
+    }
+
     BKE_reportf(CTX_wm_reports(C),
                 ctx.group_morph_report.valid ? RPT_INFO : RPT_WARNING,
                 "PMX Group Morph channels: %d errors, %d warnings, %d controller channels",
@@ -386,14 +518,12 @@ void importer_main(bContext *C, PMXImportParams &params)
                 ctx.group_morph_report.supported_channel_count);
     for (const PMXGroupMorphIssue &issue : ctx.group_morph_report.issues) {
       BKE_reportf(CTX_wm_reports(C),
-                  issue.severity == PMXGroupMorphIssue::Severity::Error ? RPT_WARNING : RPT_INFO,
+                  issue.severity == PMXGroupMorphIssue::Severity::Error || !issue.fatal ?
+                      RPT_WARNING :
+                      RPT_INFO,
                   "PMX Group Morph: %s",
                   issue.message.c_str());
     }
-
-    /* --- Phase 6: Create the shared vertex morph controller and drivers. */
-    BKE_report(CTX_wm_reports(C), RPT_INFO, "PMX import phase: morph controller");
-    create_morph_controller(ctx);
 
     /* --- Phase 7: Retain the PMX sections that have no Blender representation,
      * plus the per-vertex identity map. This runs last so every Blender name it
@@ -402,15 +532,29 @@ void importer_main(bContext *C, PMXImportParams &params)
     BKE_report(CTX_wm_reports(C), RPT_INFO, "PMX import phase: source data retention");
     persist_pmx_source_data(ctx, model, arm_result.bone_names);
   }
-  catch (const std::exception &e) {
-    BKE_reportf(CTX_wm_reports(C), RPT_ERROR, "PMX import failed for '%s': %s", params.filepath, e.what());
-    return;
+  catch (const std::exception &error) {
+    rollback_pmx_import(
+        bmain, scene, view_layer, *ids_before_import, view_layer_state);
+    WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT | ND_OB_ACTIVE, scene);
+    MEM_delete(ids_before_import);
+    BKE_reportf(error_reports,
+                RPT_ERROR,
+                "PMX import failed for '%s': %s",
+                BLI_path_basename(params.filepath),
+                error.what());
+    return PMXImportResult::FailedAfterSceneChanges;
   }
+  MEM_delete(ids_before_import);
 
-  /* Notify dependency graph of all created objects. */
+  /* Select the imported model root, matching what other Blender importers do,
+   * so post-import panels and operators (e.g. MMD Render) see the new model
+   * immediately. The view layer caches its object bases; since the import added
+   * objects without syncing, the cache is stale and the lookup would silently
+   * miss the root (5.x sync contract, cf. the PLY/FBX importers). */
   if (ctx.root_obj) {
-    Base *base = BKE_view_layer_base_find(view_layer, ctx.root_obj);
-    if (base) {
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+    BKE_view_layer_base_deselect_all(*bmain, scene, view_layer);
+    if (Base *base = BKE_view_layer_base_find(view_layer, ctx.root_obj)) {
       BKE_view_layer_base_select_and_set_active(view_layer, base);
     }
     DEG_id_tag_update_ex(bmain, &ctx.root_obj->id,
@@ -428,6 +572,7 @@ void importer_main(bContext *C, PMXImportParams &params)
   /* Hand the created armature back to the caller so post-import steps
    * (e.g. auto-apply MMD approximations) can target it. */
   params.result_armature = ctx.armature_obj;
+  return PMXImportResult::Succeeded;
 }
 
 }  // namespace blender::io::pmx

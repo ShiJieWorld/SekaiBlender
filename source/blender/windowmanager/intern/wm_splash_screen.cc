@@ -415,7 +415,7 @@ static ui::Block *wm_block_splash_create(bContext *C, ARegion *region, void * /*
         block, ibuf, 0, 0.5f * U.widget_unit, image_width, splash_height, nullptr);
 
     button_func_set(but, [block](bContext &C) { wm_block_splash_close(&C, block); });
-    /* Version is already in the splash art; don't overlay a second "SekaiBlender 1.0.1". */
+    /* Version is already in the splash art; don't overlay a second "SekaiBlender 1.0.2". */
   }
 
   /* Banner image passed through the environment, to overlay on the splash and

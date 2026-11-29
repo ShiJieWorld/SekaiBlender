@@ -45,8 +45,8 @@
 
 namespace {
 
-constexpr char kSekaiBlenderWinAppID[] = "sekaiblender.1.0.1";
-constexpr char kSekaiBlenderWinAppName[] = "SekaiBlender 1.0.1";
+constexpr char kSekaiBlenderWinAppID[] = "sekaiblender.1.0.2";
+constexpr char kSekaiBlenderWinAppName[] = "SekaiBlender 1.0.2";
 
 }  // namespace
 

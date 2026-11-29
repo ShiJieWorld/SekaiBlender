@@ -117,6 +117,7 @@ if(WITH_IO_PMX)
     io_mmd_render_ops.hh
   )
   list(APPEND LIB
+    bf::imbuf
     bf_io_pmx
   )
   add_definitions(-DWITH_IO_PMX)

@@ -26,10 +26,10 @@
  *
  * 2. Basic toon (`基础三渲二`): an EEVEE Shader-to-RGB hard-shadow group
  *    applied to original PMX materials (never to `mmd_edge.*` slots). Base
- *    texture Color drives light/dark/overall plus attach colors. BLEND
- *    materials that already have Principled Alpha keep that alpha through a
- *    Transparent Mix Shader. Applying also sets the scene look to AgX High
- *    Contrast. This is an optional preview, not the PMX import default.
+ *    texture Color drives light/dark/overall plus attach colors. Principled
+ *    Alpha, its default, or real image alpha drives a Transparent Mix Shader.
+ *    Applying also sets the scene look to AgX High Contrast. This is an
+ *    optional preview, not the PMX import default.
  */
 
 #include "io_mmd_render_ops.hh"
@@ -54,6 +54,7 @@
 #include "BKE_context.hh"
 #include "BKE_deform.hh"
 #include "BKE_idprop.hh"
+#include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_main_invariants.hh"
@@ -85,6 +86,8 @@
 #include "DEG_depsgraph_build.hh"
 
 #include "MEM_guardedalloc.h"
+
+#include "IMB_imbuf_types.hh"
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
@@ -126,8 +129,15 @@ constexpr std::array<float, 4> kDefaultEdgeColor = {0.0f, 0.0f, 0.0f, 1.0f};
 /* Basic toon (`基础三渲二`) preview — independent of the edge shell. */
 constexpr const char *kBasicToonNodeGroup = "基础三渲二";
 constexpr const char *kBasicToonGroupNodeName = "基础三渲二";
+constexpr const char *kBasicToonFrameName = "MMD Toon Frame";
 constexpr const char *kBasicToonAlphaMixName = "MMD Toon Alpha Mix";
+constexpr const char *kBasicToonAlphaValueName = "MMD Toon Alpha Value";
 constexpr const char *kBasicToonTransparentName = "MMD Toon Transparent";
+constexpr const char *kOriginalSurfaceOutputProperty = "mmd_toon_original_surface_output";
+constexpr const char *kOriginalSurfaceNodeProperty = "mmd_toon_original_surface_node";
+constexpr const char *kOriginalSurfaceSocketProperty = "mmd_toon_original_surface_socket";
+constexpr const char *kOriginalBlendMethodProperty = "mmd_toon_original_blend_method";
+constexpr const char *kOriginalSurfaceRenderMethodProperty = "mmd_toon_original_surface_render_method";
 constexpr const char *kPMXBaseTextureNodeName = "PMX Base Texture";
 constexpr const char *kAgXViewTransform = "AgX";
 constexpr const char *kAgXHighContrastLook = "AgX - High Contrast";
@@ -174,7 +184,10 @@ struct MMDRenderPanelText {
   const char *create_toon;
   const char *clean_toon;
   const char *toon_status_format;
+  const char *repair_alpha;
+  const char *repair_alpha_status_format;
   const char *no_model;
+  const char *mmd_tools_hint;
 };
 
 const MMDRenderPanelText &mmd_render_panel_text(const MMDRenderPanelLanguage language)
@@ -189,7 +202,10 @@ const MMDRenderPanelText &mmd_render_panel_text(const MMDRenderPanelLanguage lan
       "套用三渲二",
       "清除三渲二",
       "可套用材质: %d / %d",
+      "修复透明",
+      "待修复材质: %d",
       "请选择一个 PMX 模型",
+      "该模型可能由 mmd_tools 插件导入；MMD Render 仅支持内置导入器。请删除后用 文件 > 导入 > PMX 重新导入",
   };
   static const MMDRenderPanelText english = {
       "Language",
@@ -201,7 +217,11 @@ const MMDRenderPanelText &mmd_render_panel_text(const MMDRenderPanelLanguage lan
       "Apply Toon",
       "Clean Toon",
       "Toon-capable materials: %d / %d",
+      "Repair Alpha",
+      "Materials to repair: %d",
       "Select a PMX model",
+      "This model may have been imported by the mmd_tools add-on; MMD Render only supports the "
+      "built-in importer. Delete it and re-import via File > Import > PMX",
   };
   static const MMDRenderPanelText japanese = {
       "言語",
@@ -213,7 +233,11 @@ const MMDRenderPanelText &mmd_render_panel_text(const MMDRenderPanelLanguage lan
       "トゥーンを適用",
       "トゥーンを削除",
       "適用可能マテリアル: %d / %d",
+      "透明度を修復",
+      "修復対象マテリアル: %d",
       "PMX モデルを選択してください",
+      "このモデルは mmd_tools アドオンでインポートされた可能性があります。MMD Render は内蔵インポー"
+      "ターのみ対応します。削除して ファイル > インポート > PMX から再インポートしてください",
   };
   switch (language) {
     case MMDRenderPanelLanguage::English:
@@ -277,6 +301,21 @@ Object *model_root_of(Object *object)
     root = root->parent;
   }
   return root;
+}
+
+/**
+ * True when the object carries mmd_tools' import marker. The mmd_tools add-on
+ * writes a "mmd_tools_version" ID property on its model root; our own importer
+ * never does. Used to explain why a model imported by drag-and-drop (which
+ * mmd_tools' own file handler can capture) is not recognized by this panel.
+ */
+bool object_imported_by_mmd_tools(const Object *object)
+{
+  if (object == nullptr) {
+    return false;
+  }
+  const IDProperty *props = object->id.properties;
+  return props != nullptr && IDP_GetPropertyFromGroup_null(props, "mmd_tools_version") != nullptr;
 }
 
 /**
@@ -547,6 +586,64 @@ void set_interface_rgba_default(
   }
 }
 
+bool basic_toon_group_has_required_interface(bNodeTree &group)
+{
+  if (!STREQ(BKE_id_name(group.id), kBasicToonNodeGroup)) {
+    return false;
+  }
+  const std::array<const char *, 5> color_inputs = {
+      "光部颜色", "光部附着色", "暗部颜色", "暗部附着色", "整体颜色",
+  };
+  const std::array<const char *, 7> float_inputs = {
+      "光部饱和度", "光部明度", "暗部饱和度", "暗部明度", "整体饱和度", "整体明度", "整体伽马",
+  };
+  std::array<bool, 5> color_inputs_found{};
+  std::array<bool, 7> float_inputs_found{};
+  int color_output_count = 0;
+  bool valid = true;
+  group.tree_interface.foreach_item(
+      [&](const bNodeTreeInterfaceItem &item) {
+        if (item.item_type != NodeTreeInterfaceItemType::Socket) {
+          return true;
+        }
+        const auto &socket = *reinterpret_cast<const bNodeTreeInterfaceSocket *>(&item);
+        if (socket.socket_type == nullptr) {
+          return true;
+        }
+        const bool is_input = (socket.flag & NODE_INTERFACE_SOCKET_INPUT) != 0;
+        const bool is_output = (socket.flag & NODE_INTERFACE_SOCKET_OUTPUT) != 0;
+        if (is_input && STREQ(socket.socket_type, "NodeSocketColor")) {
+          for (int i = 0; i < color_inputs.size(); i++) {
+            if (STREQ(socket.name().c_str(), color_inputs[i])) {
+              valid &= !color_inputs_found[i];
+              color_inputs_found[i] = true;
+            }
+          }
+        }
+        if (is_input && STREQ(socket.socket_type, "NodeSocketFloat")) {
+          for (int i = 0; i < float_inputs.size(); i++) {
+            if (STREQ(socket.name().c_str(), float_inputs[i])) {
+              valid &= !float_inputs_found[i];
+              float_inputs_found[i] = true;
+            }
+          }
+        }
+        if (is_output && STREQ(socket.name().c_str(), "颜色") &&
+            STREQ(socket.socket_type, "NodeSocketColor"))
+        {
+          color_output_count++;
+        }
+        return true;
+      });
+  return valid && color_output_count == 1 &&
+         std::all_of(color_inputs_found.begin(), color_inputs_found.end(), [](bool found) {
+           return found;
+         }) &&
+         std::all_of(float_inputs_found.begin(), float_inputs_found.end(), [](bool found) {
+           return found;
+         });
+}
+
 bNodeTree *ensure_basic_toon_node_group(Main *bmain)
 {
   if (bmain == nullptr) {
@@ -554,9 +651,9 @@ bNodeTree *ensure_basic_toon_node_group(Main *bmain)
   }
   if (ID *existing = BKE_libblock_find_name(bmain, ID_NT, kBasicToonNodeGroup)) {
     bNodeTree *group = reinterpret_cast<bNodeTree *>(existing);
-    if (group->nodes.first() != nullptr) {
-      return group;
-    }
+    return group->nodes.first() != nullptr && basic_toon_group_has_required_interface(*group) ?
+               group :
+               nullptr;
   }
 
   bNodeTree *group = bke::node_tree_add_tree(bmain, kBasicToonNodeGroup, "ShaderNodeTree");
@@ -785,8 +882,80 @@ bNode *find_group_node(bNodeTree &ntree, const bNodeTree *group)
 bNode *find_output_node(bNodeTree &ntree)
 {
   for (bNode &node : ntree.nodes) {
-    if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL) {
+    if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
       return &node;
+    }
+  }
+  return nullptr;
+}
+
+bNode *find_basic_toon_group_node(bNodeTree &ntree)
+{
+  bNode *found = nullptr;
+  for (bNode &node : ntree.nodes) {
+    if (node.type_legacy != NODE_GROUP || node.id == nullptr) {
+      continue;
+    }
+    bNodeTree &group = *reinterpret_cast<bNodeTree *>(node.id);
+    if (!STREQ(BKE_id_name(group.id), kBasicToonNodeGroup)) {
+      continue;
+    }
+    if (found != nullptr) {
+      return nullptr;
+    }
+    found = &node;
+  }
+  return found;
+}
+
+bNode *find_unique_basic_toon_group_node(bNodeTree &ntree,
+                                         const bNodeTree *expected_group,
+                                         bool &r_valid)
+{
+  r_valid = true;
+  bNode *found = nullptr;
+  for (bNode &node : ntree.nodes) {
+    if (node.type_legacy != NODE_GROUP) {
+      continue;
+    }
+    const bool reserved_name = STRPREFIX(node.name, kBasicToonGroupNodeName);
+    if (node.id == nullptr) {
+      if (reserved_name) {
+        r_valid = false;
+        return nullptr;
+      }
+      continue;
+    }
+    bNodeTree &group = *reinterpret_cast<bNodeTree *>(node.id);
+    const bool toon_group = STREQ(BKE_id_name(group.id), kBasicToonNodeGroup);
+    if (!toon_group && !reserved_name) {
+      continue;
+    }
+    if (found != nullptr || (expected_group != nullptr && node.id != &expected_group->id)) {
+      r_valid = false;
+      return nullptr;
+    }
+    found = &node;
+  }
+  return found;
+}
+
+int count_socket_links(bNodeTree &ntree, const bNodeSocket &socket)
+{
+  int count = 0;
+  for (bNodeLink &link : ntree.links) {
+    if (link.tosock == &socket) {
+      count++;
+    }
+  }
+  return count;
+}
+
+bNodeLink *find_socket_link(bNodeTree &ntree, const bNodeSocket &socket)
+{
+  for (bNodeLink &link : ntree.links) {
+    if (link.tosock == &socket) {
+      return &link;
     }
   }
   return nullptr;
@@ -826,15 +995,390 @@ void apply_toon_socket_defaults(bNode &group_node)
   set_float_socket(bke::node_find_enabled_input_socket(group_node, "整体伽马"), kToonOverallGamma);
 }
 
+struct ToonAlphaSource {
+  bNode *owner = nullptr;
+  bNodeSocket *socket = nullptr;
+  float value = 1.0f;
+
+  bool is_linked() const
+  {
+    return owner != nullptr && socket != nullptr;
+  }
+};
+
+enum class ToonAlphaGraphState {
+  NotTooned,
+  Direct,
+  Wired,
+  Broken,
+  InvalidGraph,
+};
+
+struct ToonAlphaGraph {
+  bNode *group_node = nullptr;
+  bNode *output = nullptr;
+  bNodeSocket *surface = nullptr;
+  bNodeSocket *group_color = nullptr;
+  bNode *mix = nullptr;
+  bNode *transparent = nullptr;
+  bNode *value = nullptr;
+  ToonAlphaSource alpha_source;
+  bool has_alpha = false;
+};
+
+bool wire_toon_alpha_mix(bNodeTree &ntree,
+                         bNode &output,
+                         bNodeSocket &surface,
+                         bNode &group_node,
+                         bNodeSocket &group_color,
+                         const ToonAlphaSource &alpha_source);
+
+bool validate_toon_alpha_nodes(
+    bNodeTree &ntree, const ToonAlphaSource &alpha_source, bNode **r_mix, bNode **r_transparent,
+    bNode **r_value)
+{
+  *r_mix = find_named_node(ntree, kBasicToonAlphaMixName);
+  *r_transparent = find_named_node(ntree, kBasicToonTransparentName);
+  *r_value = find_named_node(ntree, kBasicToonAlphaValueName);
+  if (*r_mix != nullptr) {
+    if ((*r_mix)->type_legacy != SH_NODE_MIX_SHADER ||
+        bke::node_find_socket(**r_mix, SOCK_IN, "Fac"_ustr) == nullptr ||
+        bke::node_find_socket(**r_mix, SOCK_IN, "Shader"_ustr) == nullptr ||
+        bke::node_find_socket(**r_mix, SOCK_IN, "Shader_001"_ustr) == nullptr ||
+        bke::node_find_socket(**r_mix, SOCK_OUT, "Shader"_ustr) == nullptr)
+    {
+      return false;
+    }
+  }
+  if (*r_transparent != nullptr) {
+    if ((*r_transparent)->type_legacy != SH_NODE_BSDF_TRANSPARENT ||
+        bke::node_find_socket(**r_transparent, SOCK_OUT, "BSDF"_ustr) == nullptr)
+    {
+      return false;
+    }
+  }
+  if (!alpha_source.is_linked() && *r_value != nullptr) {
+    if ((*r_value)->type_legacy != SH_NODE_VALUE ||
+        bke::node_find_socket(**r_value, SOCK_OUT, "Value"_ustr) == nullptr)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool find_toon_alpha_source(bNodeTree &ntree, ToonAlphaSource &r_source);
+bool basic_toon_group_has_required_interface(bNodeTree &group);
+ToonAlphaGraphState inspect_toon_alpha_graph(Material &material, ToonAlphaGraph &r_graph);
+
+bNode *find_node_by_identifier(bNodeTree &ntree, const int32_t identifier)
+{
+  if (identifier <= 0) {
+    return nullptr;
+  }
+  for (bNode &node : ntree.nodes) {
+    if (node.identifier == identifier) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
+bool has_original_surface_properties(const bNodeTree &ntree)
+{
+  const IDProperty *props = ntree.id.properties;
+  return props != nullptr &&
+         IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceOutputProperty, IDP_INT) != nullptr &&
+         IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceNodeProperty, IDP_INT) != nullptr &&
+         IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceSocketProperty, IDP_STRING) != nullptr;
+}
+
+bool has_original_surface_record(const bNodeTree &ntree)
+{
+  const IDProperty *props = ntree.id.properties;
+  return props != nullptr &&
+         (IDP_GetPropertyFromGroup(props, kOriginalSurfaceOutputProperty) != nullptr ||
+          IDP_GetPropertyFromGroup(props, kOriginalSurfaceNodeProperty) != nullptr ||
+          IDP_GetPropertyFromGroup(props, kOriginalSurfaceSocketProperty) != nullptr);
+}
+
+void set_id_property_int(IDProperty *props, const char *name, const int value)
+{
+  if (IDProperty *prop = IDP_GetPropertyTypeFromGroup(props, name, IDP_INT)) {
+    IDP_int_set(prop, value);
+  }
+  else {
+    if (IDProperty *prop = IDP_GetPropertyFromGroup(props, name)) {
+      IDP_FreeFromGroup(props, prop);
+    }
+    IDP_AddToGroup(props, IDP_NewInt(value, name));
+  }
+}
+
+void set_id_property_string(IDProperty *props, const char *name, const char *value)
+{
+  if (IDProperty *prop = IDP_GetPropertyTypeFromGroup(props, name, IDP_STRING)) {
+    IDP_AssignString(prop, value);
+  }
+  else {
+    if (IDProperty *prop = IDP_GetPropertyFromGroup(props, name)) {
+      IDP_FreeFromGroup(props, prop);
+    }
+    IDP_AddToGroup(props, IDP_NewString(value, name));
+  }
+}
+
+struct ToonRenderModeRecord {
+  eMaterial_BlendMethod blend_method;
+  eMaterial_SurfaceRenderMethod surface_render_method;
+};
+
+enum class ToonRenderModeRecordState {
+  None,
+  Valid,
+  Invalid,
+};
+
+ToonRenderModeRecordState read_original_render_mode(const bNodeTree &ntree,
+                                                    ToonRenderModeRecord &r_record)
+{
+  const IDProperty *props = ntree.id.properties;
+  const IDProperty *blend = props != nullptr ?
+                                IDP_GetPropertyFromGroup(props, kOriginalBlendMethodProperty) :
+                                nullptr;
+  const IDProperty *surface = props != nullptr ?
+                                   IDP_GetPropertyFromGroup(
+                                       props, kOriginalSurfaceRenderMethodProperty) :
+                                   nullptr;
+  if (blend == nullptr && surface == nullptr) {
+    return ToonRenderModeRecordState::None;
+  }
+  if (blend == nullptr || surface == nullptr || blend->type != IDP_INT ||
+      surface->type != IDP_INT)
+  {
+    return ToonRenderModeRecordState::Invalid;
+  }
+  const int blend_value = IDP_int_get(blend);
+  const int surface_value = IDP_int_get(surface);
+  if ((blend_value != MA_BM_SOLID && blend_value != MA_BM_CLIP &&
+       blend_value != MA_BM_HASHED && blend_value != MA_BM_BLEND) ||
+      (surface_value != MA_SURFACE_METHOD_DEFERRED &&
+       surface_value != MA_SURFACE_METHOD_FORWARD))
+  {
+    return ToonRenderModeRecordState::Invalid;
+  }
+  r_record.blend_method = eMaterial_BlendMethod(blend_value);
+  r_record.surface_render_method = eMaterial_SurfaceRenderMethod(surface_value);
+  return ToonRenderModeRecordState::Valid;
+}
+
+void save_original_render_mode(bNodeTree &ntree, const Material &material)
+{
+  IDProperty *props = IDP_GetProperties(&ntree.id);
+  if (props != nullptr &&
+      (IDP_GetPropertyFromGroup(props, kOriginalBlendMethodProperty) != nullptr ||
+       IDP_GetPropertyFromGroup(props, kOriginalSurfaceRenderMethodProperty) != nullptr))
+  {
+    return;
+  }
+  props = IDP_EnsureProperties(&ntree.id);
+  set_id_property_int(props, kOriginalBlendMethodProperty, int(material.blend_method));
+  set_id_property_int(
+      props, kOriginalSurfaceRenderMethodProperty, int(material.surface_render_method));
+}
+
+void clear_original_surface_properties(bNodeTree &ntree)
+{
+  IDProperty *props = IDP_GetProperties(&ntree.id);
+  if (props == nullptr) {
+    return;
+  }
+  for (const char *name : {
+           kOriginalSurfaceOutputProperty,
+           kOriginalSurfaceNodeProperty,
+           kOriginalSurfaceSocketProperty,
+           kOriginalBlendMethodProperty,
+           kOriginalSurfaceRenderMethodProperty,
+       })
+  {
+    if (IDProperty *prop = IDP_GetPropertyFromGroup(props, name)) {
+      IDP_FreeFromGroup(props, prop);
+    }
+  }
+}
+
+void save_original_surface(bNodeTree &ntree,
+                           bNode &output,
+                           bNodeSocket &surface,
+                           const bool allow_save)
+{
+  if (!allow_save || has_original_surface_properties(ntree)) {
+    return;
+  }
+  IDProperty *props = IDP_EnsureProperties(&ntree.id);
+  set_id_property_int(props, kOriginalSurfaceOutputProperty, output.identifier);
+  bNodeLink *link = count_socket_links(ntree, surface) == 1 ? find_socket_link(ntree, surface) :
+                                                            nullptr;
+  if (link != nullptr && link->fromnode != nullptr && link->fromsock != nullptr) {
+    set_id_property_int(props, kOriginalSurfaceNodeProperty, link->fromnode->identifier);
+    set_id_property_string(props, kOriginalSurfaceSocketProperty, link->fromsock->identifier);
+  }
+  else {
+    set_id_property_int(props, kOriginalSurfaceNodeProperty, 0);
+    set_id_property_string(props, kOriginalSurfaceSocketProperty, "");
+  }
+}
+
+bool attach_toon_node(bNodeTree &ntree,
+                      bNode &node,
+                      bNode &frame,
+                      const bool layout,
+                      const float x,
+                      const float y)
+{
+  if (node.parent != &frame) {
+    bke::node_detach_node(ntree, node);
+    bke::node_attach_node(ntree, node, frame);
+    node.location[0] = x;
+    node.location[1] = y;
+    return true;
+  }
+  if (layout) {
+    node.location[0] = x;
+    node.location[1] = y;
+  }
+  return false;
+}
+
+bNode *ensure_toon_frame(bNodeTree &ntree, bNode &output, bool &r_created)
+{
+  r_created = false;
+  bNode *frame = find_named_node(ntree, kBasicToonFrameName);
+  if (frame != nullptr) {
+    return frame->type_legacy == NODE_FRAME ? frame : nullptr;
+  }
+  frame = add_shader_node(
+      ntree, NODE_FRAME, output.location[0] - 760.0f, output.location[1] + 200.0f);
+  if (frame == nullptr) {
+    return nullptr;
+  }
+  STRNCPY_UTF8(frame->name, kBasicToonFrameName);
+  STRNCPY_UTF8(frame->label, kBasicToonGroupNodeName);
+  r_created = true;
+  return frame;
+}
+
+bool organize_toon_nodes(bNodeTree &ntree, bNode &frame, bNode &group_node, const bool layout)
+{
+  bool changed = attach_toon_node(ntree, group_node, frame, layout, 0.0f, 240.0f);
+  if (bNode *mix = find_named_node(ntree, kBasicToonAlphaMixName)) {
+    changed |= attach_toon_node(ntree, *mix, frame, layout, 360.0f, 240.0f);
+  }
+  if (bNode *transparent = find_named_node(ntree, kBasicToonTransparentName)) {
+    changed |= attach_toon_node(ntree, *transparent, frame, layout, 0.0f, -120.0f);
+  }
+  if (bNode *value = find_named_node(ntree, kBasicToonAlphaValueName)) {
+    changed |= attach_toon_node(ntree, *value, frame, layout, 0.0f, 420.0f);
+  }
+  return changed;
+}
+
+enum class BasicToonApplyPreflight {
+  NotApplicable,
+  Applicable,
+  Invalid,
+};
+
+bool basic_toon_group_node_has_required_sockets(bNode &group_node)
+{
+  const char *color_inputs[] = {
+      "光部颜色", "光部附着色", "暗部颜色", "暗部附着色", "整体颜色",
+  };
+  for (const char *name : color_inputs) {
+    if (bke::node_find_enabled_input_socket(group_node, name) == nullptr) {
+      return false;
+    }
+  }
+  const char *float_inputs[] = {
+      "光部饱和度", "光部明度", "暗部饱和度", "暗部明度", "整体饱和度", "整体明度", "整体伽马",
+  };
+  for (const char *name : float_inputs) {
+    if (bke::node_find_enabled_input_socket(group_node, name) == nullptr) {
+      return false;
+    }
+  }
+  return bke::node_find_enabled_output_socket(group_node, "颜色") != nullptr;
+}
+
+BasicToonApplyPreflight preflight_basic_toon_apply(Material &material, bNodeTree *group)
+{
+  if (material_is_edge_slot(material) || material.nodetree == nullptr) {
+    return BasicToonApplyPreflight::NotApplicable;
+  }
+  if (group != nullptr && !basic_toon_group_has_required_interface(*group)) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  bNodeTree &ntree = *material.nodetree;
+  bNode *base = find_named_node(ntree, kPMXBaseTextureNodeName);
+  if (base == nullptr) {
+    return BasicToonApplyPreflight::NotApplicable;
+  }
+  if (base->type_legacy != SH_NODE_TEX_IMAGE) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  bNode *output = find_output_node(ntree);
+  if (output == nullptr) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  bNodeSocket *base_color = bke::node_find_socket(*base, SOCK_OUT, "Color"_ustr);
+  bNodeSocket *surface = bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr);
+  if (base_color == nullptr || surface == nullptr) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  ToonAlphaGraph existing_graph;
+  if (inspect_toon_alpha_graph(material, existing_graph) == ToonAlphaGraphState::InvalidGraph) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  ToonAlphaSource alpha_source;
+  if (find_toon_alpha_source(ntree, alpha_source)) {
+    bNode *mix = nullptr;
+    bNode *transparent = nullptr;
+    bNode *value = nullptr;
+    if (!validate_toon_alpha_nodes(ntree, alpha_source, &mix, &transparent, &value)) {
+      return BasicToonApplyPreflight::Invalid;
+    }
+  }
+  bNode *frame = find_named_node(ntree, kBasicToonFrameName);
+  if (frame != nullptr && frame->type_legacy != NODE_FRAME) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(ntree, group, group_valid);
+  if (!group_valid) {
+    return BasicToonApplyPreflight::Invalid;
+  }
+  if (group_node != nullptr) {
+    bNodeTree &node_group = *reinterpret_cast<bNodeTree *>(group_node->id);
+    if (!basic_toon_group_has_required_interface(node_group) ||
+        !basic_toon_group_node_has_required_sockets(*group_node))
+    {
+      return BasicToonApplyPreflight::Invalid;
+    }
+  }
+  return BasicToonApplyPreflight::Applicable;
+}
+
 bool apply_basic_toon_to_material(Main *bmain, Material &material, bNodeTree *group)
 {
-  if (material_is_edge_slot(material) || material.nodetree == nullptr || group == nullptr) {
+  if (material_is_edge_slot(material) || material.nodetree == nullptr || group == nullptr ||
+      !basic_toon_group_has_required_interface(*group))
+  {
     return false;
   }
   bNodeTree &ntree = *material.nodetree;
   bNode *base = find_named_node(ntree, kPMXBaseTextureNodeName);
   bNode *output = find_output_node(ntree);
-  if (base == nullptr || output == nullptr) {
+  if (base == nullptr || base->type_legacy != SH_NODE_TEX_IMAGE || output == nullptr) {
     return false;
   }
   bNodeSocket *base_color = bke::node_find_socket(*base, SOCK_OUT, "Color"_ustr);
@@ -842,9 +1386,30 @@ bool apply_basic_toon_to_material(Main *bmain, Material &material, bNodeTree *gr
   if (base_color == nullptr || surface == nullptr) {
     return false;
   }
+  ToonAlphaGraph existing_graph;
+  if (inspect_toon_alpha_graph(material, existing_graph) == ToonAlphaGraphState::InvalidGraph) {
+    return false;
+  }
 
-  bNode *group_node = find_group_node(ntree, group);
-  if (group_node == nullptr) {
+  ToonAlphaSource alpha_source;
+  const bool has_alpha = find_toon_alpha_source(ntree, alpha_source);
+  bNode *mix = nullptr;
+  bNode *transparent = nullptr;
+  bNode *value = nullptr;
+  if (has_alpha && !validate_toon_alpha_nodes(ntree, alpha_source, &mix, &transparent, &value)) {
+    return false;
+  }
+
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(ntree, group, group_valid);
+  if (!group_valid) {
+    return false;
+  }
+  const bool had_toon_nodes = group_node != nullptr ||
+                              find_named_node(ntree, kBasicToonAlphaMixName) != nullptr ||
+                              find_named_node(ntree, kBasicToonTransparentName) != nullptr;
+  const bool group_node_created = group_node == nullptr;
+  if (group_node_created) {
     group_node = bke::node_add_node(nullptr, ntree, "ShaderNodeGroup"_ustr);
     if (group_node == nullptr) {
       return false;
@@ -862,78 +1427,473 @@ bool apply_basic_toon_to_material(Main *bmain, Material &material, bNodeTree *gr
   const char *color_inputs[] = {
       "光部颜色", "光部附着色", "暗部颜色", "暗部附着色", "整体颜色",
   };
-  for (const char *name : color_inputs) {
-    if (bNodeSocket *sock = bke::node_find_enabled_input_socket(*group_node, name)) {
-      unlink_socket_inputs(ntree, *sock);
-      bke::node_add_link(ntree, *base, *base_color, *group_node, *sock);
+  bNodeSocket *color_sockets[5];
+  for (int i = 0; i < 5; i++) {
+    color_sockets[i] = bke::node_find_enabled_input_socket(*group_node, color_inputs[i]);
+    if (color_sockets[i] == nullptr) {
+      if (group_node_created) {
+        bke::node_remove_node(bmain, ntree, *group_node, true);
+      }
+      return false;
     }
   }
-  apply_toon_socket_defaults(*group_node);
-
+  const char *float_inputs[] = {
+      "光部饱和度", "光部明度", "暗部饱和度", "暗部明度", "整体饱和度", "整体明度", "整体伽马",
+  };
+  for (const char *name : float_inputs) {
+    if (bke::node_find_enabled_input_socket(*group_node, name) == nullptr) {
+      if (group_node_created) {
+        bke::node_remove_node(bmain, ntree, *group_node, true);
+      }
+      return false;
+    }
+  }
   bNodeSocket *group_color = bke::node_find_enabled_output_socket(*group_node, "颜色");
   if (group_color == nullptr) {
+    if (group_node_created) {
+      bke::node_remove_node(bmain, ntree, *group_node, true);
+    }
     return false;
   }
 
-  bNode *principled = find_principled_node(ntree);
-  bNodeSocket *alpha_from = nullptr;
-  bNode *alpha_owner = nullptr;
-  if (principled != nullptr) {
-    if (bNodeSocket *alpha = bke::node_find_enabled_input_socket(*principled, "Alpha")) {
-      for (bNodeLink &link : ntree.links) {
-        if (link.tosock == alpha && link.fromnode != nullptr && link.fromsock != nullptr) {
-          alpha_owner = link.fromnode;
-          alpha_from = link.fromsock;
-          break;
-        }
-      }
+  bool frame_created = false;
+  bNode *frame = ensure_toon_frame(ntree, *output, frame_created);
+  if (frame == nullptr) {
+    if (group_node_created) {
+      bke::node_remove_node(bmain, ntree, *group_node, true);
     }
+    return false;
   }
 
-  unlink_socket_inputs(ntree, *surface);
+  for (int i = 0; i < 5; i++) {
+    unlink_socket_inputs(ntree, *color_sockets[i]);
+    bke::node_add_link(ntree, *base, *base_color, *group_node, *color_sockets[i]);
+  }
+  apply_toon_socket_defaults(*group_node);
 
-  const bool use_blend_alpha = material.blend_method == MA_BM_BLEND && alpha_from != nullptr &&
-                               alpha_owner != nullptr;
-  if (use_blend_alpha) {
-    bNode *mix = find_named_node(ntree, kBasicToonAlphaMixName);
-    if (mix == nullptr) {
-      mix = add_shader_node(ntree, SH_NODE_MIX_SHADER, output->location[0] - 180.0f, output->location[1]);
-      STRNCPY_UTF8(mix->name, kBasicToonAlphaMixName);
-      STRNCPY_UTF8(mix->label, kBasicToonAlphaMixName);
-    }
-    bNode *trans = find_named_node(ntree, kBasicToonTransparentName);
-    if (trans == nullptr) {
-      trans = add_shader_node(
-          ntree, SH_NODE_BSDF_TRANSPARENT, mix->location[0] - 200.0f, mix->location[1] - 80.0f);
-      STRNCPY_UTF8(trans->name, kBasicToonTransparentName);
-      STRNCPY_UTF8(trans->label, kBasicToonTransparentName);
-    }
-    bNodeSocket *mix_fac = bke::node_find_socket(*mix, SOCK_IN, "Fac"_ustr);
-    bNodeSocket *mix_shader_1 = bke::node_find_socket(*mix, SOCK_IN, "Shader"_ustr);
-    bNodeSocket *mix_shader_2 = bke::node_find_socket(*mix, SOCK_IN, "Shader_001"_ustr);
-    bNodeSocket *mix_out = bke::node_find_socket(*mix, SOCK_OUT, "Shader"_ustr);
-    bNodeSocket *trans_out = bke::node_find_socket(*trans, SOCK_OUT, "BSDF"_ustr);
-    if (mix_fac == nullptr || mix_shader_1 == nullptr || mix_shader_2 == nullptr ||
-        mix_out == nullptr || trans_out == nullptr)
+  if (!had_toon_nodes) {
+    save_original_render_mode(ntree, material);
+  }
+  save_original_surface(ntree, *output, *surface, !had_toon_nodes);
+  unlink_socket_inputs(ntree, *surface);
+  if (has_alpha) {
+    if (!wire_toon_alpha_mix(
+            ntree, *output, *surface, *group_node, *group_color, alpha_source))
     {
+      if (frame_created) {
+        bke::node_remove_node(bmain, ntree, *frame, true);
+      }
+      if (group_node_created) {
+        bke::node_remove_node(bmain, ntree, *group_node, true);
+      }
       return false;
     }
-    unlink_socket_inputs(ntree, *mix_fac);
-    unlink_socket_inputs(ntree, *mix_shader_1);
-    unlink_socket_inputs(ntree, *mix_shader_2);
-    bke::node_add_link(ntree, *alpha_owner, *alpha_from, *mix, *mix_fac);
-    bke::node_add_link(ntree, *trans, *trans_out, *mix, *mix_shader_1);
-    bke::node_add_link(ntree, *group_node, *group_color, *mix, *mix_shader_2);
-    bke::node_add_link(ntree, *mix, *mix_out, *output, *surface);
   }
   else {
     bke::node_add_link(ntree, *group_node, *group_color, *output, *surface);
   }
+  organize_toon_nodes(ntree, *frame, *group_node, frame_created);
 
-  /* Keep Principled (and sphere mix) disconnected so Clean can restore Surface. */
+  /* Keep the original shader disconnected so Clean can restore Surface. */
   BKE_main_ensure_invariants(*bmain, ntree.id);
   DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
   return true;
+}
+
+bool wire_toon_alpha_mix(bNodeTree &ntree,
+                         bNode &output,
+                         bNodeSocket &surface,
+                         bNode &group_node,
+                         bNodeSocket &group_color,
+                         const ToonAlphaSource &alpha_source)
+{
+  bNode *mix = nullptr;
+  bNode *trans = nullptr;
+  bNode *value = nullptr;
+  if (!validate_toon_alpha_nodes(ntree, alpha_source, &mix, &trans, &value)) {
+    return false;
+  }
+  if (mix == nullptr) {
+    mix = add_shader_node(
+        ntree, SH_NODE_MIX_SHADER, output.location[0] - 180.0f, output.location[1]);
+    STRNCPY_UTF8(mix->name, kBasicToonAlphaMixName);
+    STRNCPY_UTF8(mix->label, kBasicToonAlphaMixName);
+  }
+  if (trans == nullptr) {
+    trans = add_shader_node(
+        ntree, SH_NODE_BSDF_TRANSPARENT, mix->location[0] - 200.0f, mix->location[1] - 80.0f);
+    STRNCPY_UTF8(trans->name, kBasicToonTransparentName);
+    STRNCPY_UTF8(trans->label, kBasicToonTransparentName);
+  }
+  bNodeSocket *mix_fac = bke::node_find_socket(*mix, SOCK_IN, "Fac"_ustr);
+  bNodeSocket *mix_shader_1 = bke::node_find_socket(*mix, SOCK_IN, "Shader"_ustr);
+  bNodeSocket *mix_shader_2 = bke::node_find_socket(*mix, SOCK_IN, "Shader_001"_ustr);
+  bNodeSocket *mix_out = bke::node_find_socket(*mix, SOCK_OUT, "Shader"_ustr);
+  bNodeSocket *trans_out = bke::node_find_socket(*trans, SOCK_OUT, "BSDF"_ustr);
+  if (mix_fac == nullptr || mix_shader_1 == nullptr || mix_shader_2 == nullptr ||
+      mix_out == nullptr || trans_out == nullptr)
+  {
+    return false;
+  }
+  if (!alpha_source.is_linked()) {
+    if (value == nullptr) {
+      value = add_shader_node(
+          ntree, SH_NODE_VALUE, mix->location[0] - 200.0f, mix->location[1] + 80.0f);
+      STRNCPY_UTF8(value->name, kBasicToonAlphaValueName);
+      STRNCPY_UTF8(value->label, kBasicToonAlphaValueName);
+    }
+    bNodeSocket *value_out = bke::node_find_socket(*value, SOCK_OUT, "Value"_ustr);
+    if (value_out == nullptr) {
+      return false;
+    }
+    set_float_socket(value_out, alpha_source.value);
+  }
+  /* Repair may enter with a direct group link, so Surface must be unlinked too. */
+  unlink_socket_inputs(ntree, surface);
+  unlink_socket_inputs(ntree, *mix_fac);
+  unlink_socket_inputs(ntree, *mix_shader_1);
+  unlink_socket_inputs(ntree, *mix_shader_2);
+  if (alpha_source.is_linked()) {
+    bke::node_add_link(ntree, *alpha_source.owner, *alpha_source.socket, *mix, *mix_fac);
+  }
+  else {
+    bNodeSocket *value_out = bke::node_find_socket(*value, SOCK_OUT, "Value"_ustr);
+    bke::node_add_link(ntree, *value, *value_out, *mix, *mix_fac);
+  }
+  bke::node_add_link(ntree, *trans, *trans_out, *mix, *mix_shader_1);
+  bke::node_add_link(ntree, group_node, group_color, *mix, *mix_shader_2);
+  bke::node_add_link(ntree, *mix, *mix_out, output, surface);
+  return true;
+}
+
+bool image_has_alpha_channel(Image *image)
+{
+  if (image == nullptr) {
+    return false;
+  }
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  const bool has_alpha = ibuf != nullptr && ibuf->can_contain_alpha();
+  BKE_image_release_ibuf(image, ibuf, lock);
+  return has_alpha;
+}
+
+/* Principled Alpha is authoritative; image alpha is a real-channel-only fallback. */
+bool find_toon_alpha_source(bNodeTree &ntree, ToonAlphaSource &r_source)
+{
+  r_source = {};
+  if (bNode *principled = find_principled_node(ntree)) {
+    if (bNodeSocket *alpha = bke::node_find_enabled_input_socket(*principled, "Alpha")) {
+      if (count_socket_links(ntree, *alpha) == 1) {
+        if (bNodeLink *link = find_socket_link(ntree, *alpha)) {
+          if (link->fromnode != nullptr && link->fromsock != nullptr) {
+            r_source.owner = link->fromnode;
+            r_source.socket = link->fromsock;
+            return true;
+          }
+        }
+      }
+      if (auto *value = alpha->default_value_typed<bNodeSocketValueFloat>()) {
+        r_source.value = value->value;
+        return true;
+      }
+    }
+  }
+  if (bNode *base = find_named_node(ntree, kPMXBaseTextureNodeName)) {
+    if (base->type_legacy == SH_NODE_TEX_IMAGE &&
+        image_has_alpha_channel(reinterpret_cast<Image *>(base->id)))
+    {
+      if (bNodeSocket *alpha = bke::node_find_enabled_output_socket(*base, "Alpha")) {
+        r_source.owner = base;
+        r_source.socket = alpha;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ToonAlphaGraphState inspect_toon_alpha_graph(Material &material, ToonAlphaGraph &r_graph)
+{
+  r_graph = {};
+  if (material_is_edge_slot(material) || material.nodetree == nullptr) {
+    return ToonAlphaGraphState::NotTooned;
+  }
+  bNodeTree &ntree = *material.nodetree;
+  bool group_valid = false;
+  r_graph.group_node = find_unique_basic_toon_group_node(ntree, nullptr, group_valid);
+  if (!group_valid) {
+    return ToonAlphaGraphState::InvalidGraph;
+  }
+  if (r_graph.group_node == nullptr) {
+    return ToonAlphaGraphState::NotTooned;
+  }
+  r_graph.output = find_output_node(ntree);
+  if (r_graph.output == nullptr) {
+    return ToonAlphaGraphState::InvalidGraph;
+  }
+  bNodeTree &group = *reinterpret_cast<bNodeTree *>(r_graph.group_node->id);
+  if (!basic_toon_group_has_required_interface(group)) {
+    return ToonAlphaGraphState::InvalidGraph;
+  }
+  r_graph.surface = bke::node_find_socket(*r_graph.output, SOCK_IN, "Surface"_ustr);
+  r_graph.group_color = bke::node_find_enabled_output_socket(*r_graph.group_node, "颜色");
+  if (r_graph.surface == nullptr || r_graph.group_color == nullptr) {
+    return ToonAlphaGraphState::InvalidGraph;
+  }
+  r_graph.has_alpha = find_toon_alpha_source(ntree, r_graph.alpha_source);
+  if (!validate_toon_alpha_nodes(
+          ntree, r_graph.alpha_source, &r_graph.mix, &r_graph.transparent, &r_graph.value))
+  {
+    return ToonAlphaGraphState::InvalidGraph;
+  }
+  if (r_graph.mix == nullptr) {
+    const bNodeLink *surface_link = find_socket_link(ntree, *r_graph.surface);
+    if (count_socket_links(ntree, *r_graph.surface) == 1 && surface_link != nullptr &&
+        surface_link->fromnode == r_graph.group_node &&
+        surface_link->fromsock == r_graph.group_color)
+    {
+      return ToonAlphaGraphState::Direct;
+    }
+    return ToonAlphaGraphState::Broken;
+  }
+
+  bNodeSocket *mix_fac = bke::node_find_socket(*r_graph.mix, SOCK_IN, "Fac"_ustr);
+  bNodeSocket *mix_shader_1 = bke::node_find_socket(*r_graph.mix, SOCK_IN, "Shader"_ustr);
+  bNodeSocket *mix_shader_2 = bke::node_find_socket(*r_graph.mix, SOCK_IN, "Shader_001"_ustr);
+  bNodeSocket *mix_out = bke::node_find_socket(*r_graph.mix, SOCK_OUT, "Shader"_ustr);
+  bNodeSocket *trans_out = r_graph.transparent != nullptr ?
+                               bke::node_find_socket(*r_graph.transparent, SOCK_OUT, "BSDF"_ustr) :
+                               nullptr;
+  if (mix_fac == nullptr || mix_shader_1 == nullptr || mix_shader_2 == nullptr ||
+      mix_out == nullptr || trans_out == nullptr || !r_graph.has_alpha)
+  {
+    return ToonAlphaGraphState::Broken;
+  }
+
+  const bNodeLink *surface_link = find_socket_link(ntree, *r_graph.surface);
+  const bNodeLink *fac_link = find_socket_link(ntree, *mix_fac);
+  const bNodeLink *shader_1_link = find_socket_link(ntree, *mix_shader_1);
+  const bNodeLink *shader_2_link = find_socket_link(ntree, *mix_shader_2);
+  if (surface_link == nullptr || surface_link->fromnode != r_graph.mix ||
+      surface_link->fromsock != mix_out || shader_1_link == nullptr ||
+      shader_1_link->fromnode != r_graph.transparent || shader_1_link->fromsock != trans_out ||
+      shader_2_link == nullptr || shader_2_link->fromnode != r_graph.group_node ||
+      shader_2_link->fromsock != r_graph.group_color || fac_link == nullptr ||
+      count_socket_links(ntree, *r_graph.surface) != 1 ||
+      count_socket_links(ntree, *mix_fac) != 1 ||
+      count_socket_links(ntree, *mix_shader_1) != 1 ||
+      count_socket_links(ntree, *mix_shader_2) != 1)
+  {
+    return ToonAlphaGraphState::Broken;
+  }
+
+  if (r_graph.alpha_source.is_linked()) {
+    if (fac_link->fromnode != r_graph.alpha_source.owner ||
+        fac_link->fromsock != r_graph.alpha_source.socket)
+    {
+      return ToonAlphaGraphState::Broken;
+    }
+  }
+  else {
+    bNodeSocket *value_out = r_graph.value != nullptr ?
+                                 bke::node_find_socket(*r_graph.value, SOCK_OUT, "Value"_ustr) :
+                                 nullptr;
+    const auto *value =
+        value_out != nullptr ? value_out->default_value_typed<bNodeSocketValueFloat>() : nullptr;
+    if (fac_link->fromnode != r_graph.value || fac_link->fromsock != value_out ||
+        value == nullptr || std::fabs(value->value - r_graph.alpha_source.value) > 1.0e-6f)
+    {
+      return ToonAlphaGraphState::Broken;
+    }
+  }
+  return ToonAlphaGraphState::Wired;
+}
+
+enum class ToonAlphaRepairState {
+  Repaired,
+  AlreadyOk,
+  NoAlphaSource,
+  InvalidGraph,
+  NotTooned,
+};
+
+bool toon_alpha_render_mode_is_valid(const Material &material)
+{
+  return material.blend_method == MA_BM_BLEND &&
+         material.surface_render_method == MA_SURFACE_METHOD_FORWARD;
+}
+
+bool can_repair_toon_alpha_for_material(Material &material, bNodeTree *expected_group)
+{
+  ToonAlphaGraph graph;
+  const ToonAlphaGraphState state = inspect_toon_alpha_graph(material, graph);
+  if (state == ToonAlphaGraphState::NotTooned) {
+    return true;
+  }
+  if (state == ToonAlphaGraphState::InvalidGraph) {
+    return false;
+  }
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(
+      *material.nodetree, expected_group, group_valid);
+  if (!group_valid || group_node != graph.group_node) {
+    return false;
+  }
+  bNode *frame = find_named_node(*material.nodetree, kBasicToonFrameName);
+  if (frame != nullptr && frame->type_legacy != NODE_FRAME) {
+    return false;
+  }
+  ToonRenderModeRecord render_mode;
+  return read_original_render_mode(*material.nodetree, render_mode) !=
+         ToonRenderModeRecordState::Invalid;
+}
+
+ToonAlphaRepairState repair_toon_alpha_for_material(Main *bmain,
+                                                     Material &material,
+                                                     bNodeTree *expected_group)
+{
+  ToonAlphaGraph graph;
+  const ToonAlphaGraphState state = inspect_toon_alpha_graph(material, graph);
+  if (state == ToonAlphaGraphState::NotTooned) {
+    return ToonAlphaRepairState::NotTooned;
+  }
+  if (state == ToonAlphaGraphState::InvalidGraph) {
+    return ToonAlphaRepairState::InvalidGraph;
+  }
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(
+      *material.nodetree, expected_group, group_valid);
+  if (!group_valid || group_node != graph.group_node) {
+    return ToonAlphaRepairState::InvalidGraph;
+  }
+  if (state != ToonAlphaGraphState::Wired && !graph.has_alpha) {
+    return ToonAlphaRepairState::NoAlphaSource;
+  }
+
+  bNodeTree &ntree = *material.nodetree;
+  ToonRenderModeRecord mode_record;
+  if (read_original_render_mode(ntree, mode_record) == ToonRenderModeRecordState::Invalid) {
+    return ToonAlphaRepairState::InvalidGraph;
+  }
+  bool frame_created = false;
+  bNode *frame = ensure_toon_frame(ntree, *graph.output, frame_created);
+  if (frame == nullptr) {
+    return ToonAlphaRepairState::InvalidGraph;
+  }
+
+  if (state == ToonAlphaGraphState::Wired) {
+    bool changed = organize_toon_nodes(ntree, *frame, *graph.group_node, frame_created);
+    if (!toon_alpha_render_mode_is_valid(material)) {
+      save_original_render_mode(ntree, material);
+      material.blend_method = MA_BM_BLEND;
+      material.surface_render_method = MA_SURFACE_METHOD_FORWARD;
+      changed = true;
+    }
+    if (changed) {
+      BKE_main_ensure_invariants(*bmain, ntree.id);
+      DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+      return ToonAlphaRepairState::Repaired;
+    }
+    return ToonAlphaRepairState::AlreadyOk;
+  }
+
+  if (!wire_toon_alpha_mix(ntree,
+                           *graph.output,
+                           *graph.surface,
+                           *graph.group_node,
+                           *graph.group_color,
+                           graph.alpha_source))
+  {
+    if (frame_created) {
+      bke::node_remove_node(bmain, ntree, *frame, true);
+    }
+    return ToonAlphaRepairState::InvalidGraph;
+  }
+  organize_toon_nodes(ntree, *frame, *graph.group_node, frame_created);
+  if (!toon_alpha_render_mode_is_valid(material)) {
+    save_original_render_mode(ntree, material);
+  }
+  /* Dithered alpha becomes noise; match the importer's blended overlap preview. */
+  material.blend_method = MA_BM_BLEND;
+  material.surface_render_method = MA_SURFACE_METHOD_FORWARD;
+  BKE_main_ensure_invariants(*bmain, ntree.id);
+  DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+  return ToonAlphaRepairState::Repaired;
+}
+
+/** Count tooned materials whose alpha graph or render mode needs repair. */
+int count_toon_alpha_repairable(const Span<Material *> materials)
+{
+  int count = 0;
+  for (Material *material : materials) {
+    if (material == nullptr) {
+      continue;
+    }
+    ToonAlphaGraph graph;
+    const ToonAlphaGraphState state = inspect_toon_alpha_graph(*material, graph);
+    const bool graph_needs_repair =
+        (state == ToonAlphaGraphState::Broken || state == ToonAlphaGraphState::Direct) &&
+        graph.has_alpha;
+    const bool render_mode_needs_repair =
+        state == ToonAlphaGraphState::Wired && !toon_alpha_render_mode_is_valid(*material);
+    if (graph_needs_repair || render_mode_needs_repair) {
+      count++;
+    }
+  }
+  return count;
+}
+
+bool can_restore_principled_surface(Material &material)
+{
+  if (material.nodetree == nullptr) {
+    return false;
+  }
+  bNodeTree &ntree = *material.nodetree;
+  bNode *output = find_output_node(ntree);
+  bNode *principled = find_principled_node(ntree);
+  return output != nullptr && principled != nullptr &&
+         bke::node_find_socket(*principled, SOCK_OUT, "BSDF"_ustr) != nullptr &&
+         bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr) != nullptr;
+}
+
+bool can_restore_original_surface(Material &material,
+                                  bNodeTree &ntree,
+                                  bNode *fallback_output)
+{
+  IDProperty *props = IDP_GetProperties(&ntree.id);
+  if (props != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceOutputProperty, IDP_INT) != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceNodeProperty, IDP_INT) != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceSocketProperty, IDP_STRING) != nullptr)
+  {
+    const int output_id = IDP_int_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceOutputProperty, IDP_INT));
+    const int source_id = IDP_int_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceNodeProperty, IDP_INT));
+    const char *socket_id = IDP_string_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceSocketProperty, IDP_STRING));
+    bNode *output = find_node_by_identifier(ntree, output_id);
+    if (output == nullptr) {
+      output = fallback_output;
+    }
+    bNodeSocket *surface = output != nullptr ?
+                               bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr) :
+                               nullptr;
+    if (surface == nullptr) {
+      return false;
+    }
+    if (source_id == 0) {
+      return true;
+    }
+    bNode *source = find_node_by_identifier(ntree, source_id);
+    return source != nullptr &&
+           bke::node_find_socket(*source, SOCK_OUT, UString(socket_id)) != nullptr;
+  }
+  if (has_original_surface_record(ntree)) {
+    return false;
+  }
+  return can_restore_principled_surface(material);
 }
 
 bool restore_principled_surface(Main *bmain, Material &material)
@@ -959,30 +1919,163 @@ bool restore_principled_surface(Main *bmain, Material &material)
   return true;
 }
 
-void clean_basic_toon_from_material(Main *bmain, Material &material, bNodeTree *group)
+bool restore_original_surface(Main *bmain,
+                              Material &material,
+                              bNodeTree &ntree,
+                              bNode *fallback_output)
+{
+  IDProperty *props = IDP_GetProperties(&ntree.id);
+  int output_id = 0;
+  int source_id = 0;
+  const char *socket_id = nullptr;
+  if (props != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceOutputProperty, IDP_INT) != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceNodeProperty, IDP_INT) != nullptr &&
+      IDP_GetPropertyTypeFromGroup(props, kOriginalSurfaceSocketProperty, IDP_STRING) != nullptr)
+  {
+    output_id = IDP_int_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceOutputProperty, IDP_INT));
+    source_id = IDP_int_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceNodeProperty, IDP_INT));
+    socket_id = IDP_string_get(IDP_GetPropertyTypeFromGroup(
+        props, kOriginalSurfaceSocketProperty, IDP_STRING));
+    bNode *output = find_node_by_identifier(ntree, output_id);
+    if (output == nullptr) {
+      output = fallback_output;
+    }
+    bNodeSocket *surface = output != nullptr ?
+                               bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr) :
+                               nullptr;
+    if (surface != nullptr) {
+      if (source_id == 0) {
+        unlink_socket_inputs(ntree, *surface);
+        BKE_main_ensure_invariants(*bmain, ntree.id);
+        DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+        return true;
+      }
+      bNode *source = find_node_by_identifier(ntree, source_id);
+      bNodeSocket *socket = source != nullptr ?
+                               bke::node_find_socket(*source, SOCK_OUT, UString(socket_id)) :
+                               nullptr;
+      if (socket != nullptr) {
+        unlink_socket_inputs(ntree, *surface);
+        bke::node_add_link(ntree, *source, *socket, *output, *surface);
+        BKE_main_ensure_invariants(*bmain, ntree.id);
+        DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+        return true;
+      }
+    }
+  }
+  if (has_original_surface_record(ntree)) {
+    return false;
+  }
+  return restore_principled_surface(bmain, material);
+}
+
+enum class BasicToonCleanResult {
+  NotTooned,
+  Cleaned,
+  LegacyRenderMode,
+  Failed,
+};
+
+BasicToonCleanResult validate_basic_toon_clean(Material &material, bNodeTree *group)
 {
   if (material_is_edge_slot(material) || material.nodetree == nullptr) {
-    return;
+    return BasicToonCleanResult::NotTooned;
   }
   bNodeTree &ntree = *material.nodetree;
-  bNode *group_node = group != nullptr ? find_group_node(ntree, group) :
-                                         find_named_node(ntree, kBasicToonGroupNodeName);
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(ntree, group, group_valid);
+  if (!group_valid) {
+    return BasicToonCleanResult::Failed;
+  }
   bNode *mix = find_named_node(ntree, kBasicToonAlphaMixName);
   bNode *trans = find_named_node(ntree, kBasicToonTransparentName);
-  const bool restored = restore_principled_surface(bmain, material);
-  if (mix != nullptr) {
+  bNode *value = find_named_node(ntree, kBasicToonAlphaValueName);
+  bNode *frame = find_named_node(ntree, kBasicToonFrameName);
+  if (frame != nullptr && frame->type_legacy != NODE_FRAME) {
+    frame = nullptr;
+  }
+  if (group_node == nullptr && mix == nullptr && trans == nullptr && value == nullptr &&
+      frame == nullptr && !has_original_surface_properties(ntree))
+  {
+    return BasicToonCleanResult::NotTooned;
+  }
+  ToonRenderModeRecord render_mode;
+  const ToonRenderModeRecordState render_mode_state =
+      read_original_render_mode(ntree, render_mode);
+  if (render_mode_state == ToonRenderModeRecordState::Invalid) {
+    return BasicToonCleanResult::Failed;
+  }
+  if (!can_restore_original_surface(material, ntree, find_output_node(ntree))) {
+    return BasicToonCleanResult::Failed;
+  }
+  if (render_mode_state == ToonRenderModeRecordState::None) {
+    return BasicToonCleanResult::LegacyRenderMode;
+  }
+  return BasicToonCleanResult::Cleaned;
+}
+
+BasicToonCleanResult clean_basic_toon_from_material(Main *bmain,
+                                                   Material &material,
+                                                   bNodeTree *group)
+{
+  const BasicToonCleanResult preflight = validate_basic_toon_clean(material, group);
+  if (preflight == BasicToonCleanResult::Failed ||
+      preflight == BasicToonCleanResult::NotTooned)
+  {
+    return preflight;
+  }
+  bNodeTree &ntree = *material.nodetree;
+  bool group_valid = false;
+  bNode *group_node = find_unique_basic_toon_group_node(ntree, group, group_valid);
+  if (!group_valid) {
+    return BasicToonCleanResult::Failed;
+  }
+  bNode *mix = find_named_node(ntree, kBasicToonAlphaMixName);
+  bNode *trans = find_named_node(ntree, kBasicToonTransparentName);
+  bNode *value = find_named_node(ntree, kBasicToonAlphaValueName);
+  bNode *frame = find_named_node(ntree, kBasicToonFrameName);
+  if (frame != nullptr && frame->type_legacy != NODE_FRAME) {
+    frame = nullptr;
+  }
+  if (group_node == nullptr && mix == nullptr && trans == nullptr && value == nullptr &&
+      frame == nullptr && !has_original_surface_properties(ntree))
+  {
+    return BasicToonCleanResult::NotTooned;
+  }
+  ToonRenderModeRecord render_mode;
+  const ToonRenderModeRecordState render_mode_state = read_original_render_mode(ntree, render_mode);
+  if (render_mode_state == ToonRenderModeRecordState::Invalid) {
+    return BasicToonCleanResult::Failed;
+  }
+  if (!restore_original_surface(bmain, material, ntree, find_output_node(ntree))) {
+    return BasicToonCleanResult::Failed;
+  }
+  if (render_mode_state == ToonRenderModeRecordState::Valid) {
+    material.blend_method = render_mode.blend_method;
+    material.surface_render_method = render_mode.surface_render_method;
+  }
+  if (mix != nullptr && mix->type_legacy == SH_NODE_MIX_SHADER) {
     bke::node_remove_node(bmain, ntree, *mix, true);
   }
-  if (trans != nullptr) {
+  if (trans != nullptr && trans->type_legacy == SH_NODE_BSDF_TRANSPARENT) {
     bke::node_remove_node(bmain, ntree, *trans, true);
+  }
+  if (value != nullptr && value->type_legacy == SH_NODE_VALUE) {
+    bke::node_remove_node(bmain, ntree, *value, true);
   }
   if (group_node != nullptr) {
     bke::node_remove_node(bmain, ntree, *group_node, true);
   }
-  if (!restored) {
-    BKE_main_ensure_invariants(*bmain, ntree.id);
-    DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+  if (frame != nullptr) {
+    bke::node_remove_node(bmain, ntree, *frame, true);
   }
+  clear_original_surface_properties(ntree);
+  BKE_main_ensure_invariants(*bmain, ntree.id);
+  DEG_id_tag_update(&material.id, ID_RECALC_SHADING);
+  return BasicToonCleanResult::Cleaned;
 }
 
 bool mesh_has_pmx_base_texture(Object *object)
@@ -1483,17 +2576,94 @@ wmOperatorStatus mmd_basic_toon_setup_exec(bContext *C, wmOperator *op)
     if (ID *existing = BKE_libblock_find_name(bmain, ID_NT, kBasicToonNodeGroup)) {
       group = reinterpret_cast<bNodeTree *>(existing);
     }
+    int invalid = 0;
+    int legacy_render_mode = 0;
     for (Material *material : materials) {
-      clean_basic_toon_from_material(bmain, *material, group);
+      const BasicToonCleanResult state = validate_basic_toon_clean(*material, group);
+      if (state == BasicToonCleanResult::Failed) {
+        invalid++;
+      }
+      else if (state == BasicToonCleanResult::LegacyRenderMode) {
+        legacy_render_mode++;
+      }
+    }
+    if (invalid > 0) {
+      BKE_reportf(op->reports,
+                  RPT_ERROR,
+                  "MMD Render: could not restore the original Surface on %d material(s)",
+                  invalid);
+      return OPERATOR_CANCELLED;
+    }
+    int cleaned = 0;
+    int failed = 0;
+    for (Material *material : materials) {
+      const BasicToonCleanResult result = clean_basic_toon_from_material(bmain, *material, group);
+      if (result == BasicToonCleanResult::Cleaned ||
+          result == BasicToonCleanResult::LegacyRenderMode)
+      {
+        cleaned++;
+      }
+      else if (result == BasicToonCleanResult::Failed) {
+        failed++;
+      }
     }
     WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, nullptr);
+    if (failed > 0) {
+      BKE_reportf(op->reports,
+                  cleaned > 0 ? RPT_WARNING : RPT_ERROR,
+                  "MMD Render: could not restore the original Surface on %d material(s)",
+                  failed);
+      if (cleaned == 0) {
+        return OPERATOR_CANCELLED;
+      }
+    }
+    if (legacy_render_mode > 0) {
+      BKE_reportf(CTX_wm_reports(C),
+                  RPT_WARNING,
+                  "MMD Render: could not restore the original render mode on %d material(s); "
+                  "keeping current render mode",
+                  legacy_render_mode);
+    }
     BKE_reportf(op->reports,
                 RPT_INFO,
                 "MMD Render: removed basic toon from %d material(s)",
-                int(materials.size()));
+                cleaned);
     return OPERATOR_FINISHED;
   }
 
+  bNodeTree *existing_group = nullptr;
+  if (ID *existing = BKE_libblock_find_name(bmain, ID_NT, kBasicToonNodeGroup)) {
+    existing_group = reinterpret_cast<bNodeTree *>(existing);
+    if (existing_group->nodes.first() == nullptr ||
+        !basic_toon_group_has_required_interface(*existing_group))
+    {
+      BKE_report(op->reports, RPT_ERROR, "MMD Render: failed to build the basic toon node group");
+      return OPERATOR_CANCELLED;
+    }
+  }
+  int applicable = 0;
+  int invalid = 0;
+  for (Material *material : materials) {
+    const BasicToonApplyPreflight state =
+        preflight_basic_toon_apply(*material, existing_group);
+    if (state == BasicToonApplyPreflight::Applicable) {
+      applicable++;
+    }
+    else if (state == BasicToonApplyPreflight::Invalid) {
+      invalid++;
+    }
+  }
+  if (invalid > 0) {
+    BKE_reportf(op->reports,
+                RPT_ERROR,
+                "MMD Render: invalid basic toon setup on %d material(s)",
+                invalid);
+    return OPERATOR_CANCELLED;
+  }
+  if (applicable == 0) {
+    BKE_report(op->reports, RPT_WARNING, "MMD Render: no PMX material accepted the basic toon");
+    return OPERATOR_CANCELLED;
+  }
   bNodeTree *group = ensure_basic_toon_node_group(bmain);
   if (group == nullptr) {
     BKE_report(op->reports, RPT_ERROR, "MMD Render: failed to build the basic toon node group");
@@ -1506,18 +2676,106 @@ wmOperatorStatus mmd_basic_toon_setup_exec(bContext *C, wmOperator *op)
       applied++;
     }
   }
-  apply_agx_high_contrast(scene);
-  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, nullptr);
-  WM_event_add_notifier(C, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-
   if (applied == 0) {
     BKE_report(op->reports, RPT_WARNING, "MMD Render: no PMX material accepted the basic toon");
     return OPERATOR_CANCELLED;
   }
+  apply_agx_high_contrast(scene);
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, nullptr);
+  WM_event_add_notifier(C, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
   BKE_reportf(op->reports,
               RPT_INFO,
               "MMD Render: applied basic toon to %d material(s)",
               applied);
+  return OPERATOR_FINISHED;
+}
+
+wmOperatorStatus mmd_toon_alpha_repair_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  Object *active = CTX_data_active_object(C);
+  if (bmain == nullptr || active == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "MMD Render: select a PMX model first");
+    return OPERATOR_CANCELLED;
+  }
+
+  const Vector<Object *> meshes = collect_model_toon_meshes(bmain, active);
+  if (meshes.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "MMD Render: no PMX mesh found for the active model");
+    return OPERATOR_CANCELLED;
+  }
+
+  const Vector<Material *> materials = collect_model_toon_materials(meshes);
+  bNodeTree *group = nullptr;
+  if (ID *existing = BKE_libblock_find_name(bmain, ID_NT, kBasicToonNodeGroup)) {
+    group = reinterpret_cast<bNodeTree *>(existing);
+  }
+  int invalid = 0;
+  for (Material *material : materials) {
+    if (!can_repair_toon_alpha_for_material(*material, group)) {
+      invalid++;
+    }
+  }
+  if (invalid > 0) {
+    BKE_reportf(op->reports,
+                RPT_ERROR,
+                "MMD Render: invalid toon alpha node graph on %d material(s)",
+                invalid);
+    return OPERATOR_CANCELLED;
+  }
+
+  invalid = 0;
+  int repaired = 0;
+  int already_ok = 0;
+  int no_alpha = 0;
+  for (Material *material : materials) {
+    const ToonAlphaRepairState state = repair_toon_alpha_for_material(bmain, *material, group);
+    switch (state) {
+      case ToonAlphaRepairState::Repaired:
+        repaired++;
+        break;
+      case ToonAlphaRepairState::AlreadyOk:
+        already_ok++;
+        break;
+      case ToonAlphaRepairState::NoAlphaSource:
+        no_alpha++;
+        break;
+      case ToonAlphaRepairState::InvalidGraph:
+        invalid++;
+        break;
+      case ToonAlphaRepairState::NotTooned:
+        break;
+    }
+  }
+
+  if (repaired == 0) {
+    if (invalid > 0) {
+      BKE_reportf(op->reports,
+                  RPT_ERROR,
+                  "MMD Render: invalid toon alpha node graph on %d material(s)",
+                  invalid);
+      return OPERATOR_CANCELLED;
+    }
+    if (already_ok == 0) {
+      BKE_report(op->reports,
+                 RPT_WARNING,
+                 "MMD Render: no tooned material with a usable alpha source to repair");
+      return OPERATOR_CANCELLED;
+    }
+    BKE_reportf(
+        op->reports, RPT_INFO, "MMD Render: alpha already wired on %d material(s)", already_ok);
+    return OPERATOR_FINISHED;
+  }
+
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, nullptr);
+  BKE_reportf(op->reports,
+              RPT_INFO,
+              "MMD Render: repaired alpha on %d material(s) (%d already ok, %d without alpha "
+              "source, %d invalid)",
+              repaired,
+              already_ok,
+              no_alpha,
+              invalid);
   return OPERATOR_FINISHED;
 }
 
@@ -1551,6 +2809,12 @@ void mmd_render_panel_draw(const bContext *C, Panel *panel)
   const Vector<Object *> edge_meshes = collect_model_meshes(bmain, active);
   const Vector<Object *> toon_meshes = collect_model_toon_meshes(bmain, active);
   if (edge_meshes.is_empty() && toon_meshes.is_empty()) {
+    if (object_imported_by_mmd_tools(model_root_of(active))) {
+      ui::Layout &hint_column = layout.column(false);
+      hint_column.red_alert_set(true);
+      hint_column.label_multiline(text.mmd_tools_hint, ICON_ERROR);
+      return;
+    }
     layout.label(text.no_model, ICON_INFO);
     return;
   }
@@ -1597,10 +2861,13 @@ void mmd_render_panel_draw(const bContext *C, Panel *panel)
       toon_capable++;
     }
   }
+  const int toon_repairable = count_toon_alpha_repairable(toon_materials);
   if (ui::Layout *toon = layout.panel(C, "mmd_render_basic_toon", false, text.basic_toon)) {
     char status[64];
     SNPRINTF(status, text.toon_status_format, toon_capable, int(toon_materials.size()));
     toon->label(status, ICON_NODETREE);
+    SNPRINTF(status, text.repair_alpha_status_format, toon_repairable);
+    toon->label(status, toon_repairable > 0 ? ICON_ERROR : ICON_CHECKMARK);
 
     ui::Layout &column = toon->column(true);
     PointerRNA create_props = column.op(
@@ -1608,6 +2875,7 @@ void mmd_render_panel_draw(const bContext *C, Panel *panel)
     RNA_enum_set(&create_props, "action", int(BasicToonAction::Create));
     PointerRNA clean_props = column.op("WM_OT_mmd_basic_toon_setup", text.clean_toon, ICON_X);
     RNA_enum_set(&clean_props, "action", int(BasicToonAction::Clean));
+    column.op("WM_OT_mmd_toon_alpha_repair", text.repair_alpha, ICON_FILE_REFRESH);
   }
 }
 
@@ -1673,6 +2941,18 @@ void WM_OT_mmd_basic_toon_setup(wmOperatorType *ot)
                           int(BasicToonAction::Create),
                           "Action",
                           "Apply or remove the basic toon shader");
+}
+
+void WM_OT_mmd_toon_alpha_repair(wmOperatorType *ot)
+{
+  ot->name = "MMD Toon Alpha Repair";
+  ot->description = "Re-wire the toon color through an alpha mix on materials whose "
+                    "transparency was dropped by the basic toon apply (black patches on "
+                    "partially transparent textures, GitHub issue #9)";
+  ot->idname = "WM_OT_mmd_toon_alpha_repair";
+  ot->exec = mmd_toon_alpha_repair_exec;
+  ot->poll = poll_mmd_model;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 }
 
 void ED_mmd_render_panel_register(ARegionType *art)

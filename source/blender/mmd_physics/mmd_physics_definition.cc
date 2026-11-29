@@ -406,25 +406,40 @@ MMDPhysicsBuildResult build_physics_definition(const PMXModel &model,
       rigid_valid = false;
     }
     else {
-      const int required_axes = rigid.shape_type == 0 ? 1 : 2;
-      const int axis_count = rigid.shape_type == 1 ? 3 : required_axes;
-      bool clamped_any = false;
-      for (int axis = 0; axis < axis_count; axis++) {
-        if (!positive_shape_value(rigid.shape_size[axis])) {
-          rigid.shape_size[axis] = kMinShapeSize;
-          clamped_any = true;
+      const int used_axes = rigid.shape_type == 0 ? 1 : rigid.shape_type == 1 ? 3 : 2;
+      bool clamped_required = false;
+      bool normalized_unused = false;
+      for (int axis = 0; axis < 3; axis++) {
+        if (axis < used_axes) {
+          if (!positive_shape_value(rigid.shape_size[axis])) {
+            rigid.shape_size[axis] = kMinShapeSize;
+            clamped_required = true;
+          }
+        }
+        else if (!std::isfinite(rigid.shape_size[axis])) {
+          rigid.shape_size[axis] = 0.0f;
+          normalized_unused = true;
         }
       }
-      if (clamped_any) {
+      if (clamped_required || normalized_unused) {
         /* Zero/negative/non-finite shape dimensions are authoring artifacts in
          * real distributed models (invisible dummy rigid bodies); MMD itself
          * tolerates them. Refusing the whole definition for one body left the
-         * entire model without physics (GitHub issue #5). Clamp to a minimal
-         * Bullet-valid size instead and record the original values. */
+         * entire model without physics (GitHub issue #5). Clamp required
+         * dimensions to a minimal Bullet-valid size and clear non-finite unused
+         * dimensions so the persisted definition always reads back cleanly. */
         std::ostringstream detail;
-        detail << (rigid.shape_type == 1 ? "box dimensions" : "required dimensions")
-               << " were not positive/finite; clamped to " << kMinShapeSize
-               << " (original PMX shape_size=(" << pmx_rigid.shape_size[0] << ", "
+        if (clamped_required) {
+          detail << (rigid.shape_type == 1 ? "box dimensions" : "required dimensions")
+                 << " were not positive/finite; clamped to " << kMinShapeSize;
+        }
+        if (normalized_unused) {
+          if (clamped_required) {
+            detail << "; ";
+          }
+          detail << "unused dimensions were not finite; normalized to 0";
+        }
+        detail << " (original PMX shape_size=(" << pmx_rigid.shape_size[0] << ", "
                << pmx_rigid.shape_size[1] << ", " << pmx_rigid.shape_size[2] << "))";
         add_warning(result, "rigid_bodies", i, "shape_size", detail.str());
       }
